@@ -66,6 +66,12 @@ func ListenShm(path string, timeout time.Duration) (interfaces.TransportListener
 	now := uint64(time.Now().UnixNano())
 	atomic.StoreUint64(t.MyActivity, now)
 	atomic.StoreUint64(t.PeerActivity, now)
+	if t.MyPID != nil {
+		atomic.StoreUint64(t.MyPID, uint64(os.Getpid()))
+	}
+	if t.PeerPID != nil {
+		atomic.StoreUint64(t.PeerPID, 0)
+	}
 
 	return &ShmListener{
 		path:      path,
@@ -104,6 +110,9 @@ func (l *ShmListener) Accept() (interfaces.TransportConnection, error) {
 				if !l.transport.closed.Load() && !l.transport.unmapped.Load() {
 					atomic.StoreUint64(l.transport.ServerStatus, StatusListening)
 					atomic.CompareAndSwapUint64(l.transport.ClientStatus, StatusConnected, StatusIdle)
+					if l.transport.PeerPID != nil {
+						atomic.StoreUint64(l.transport.PeerPID, 0)
+					}
 				}
 				atomic.StoreInt32(&l.acceptCount, 0)
 				return nil

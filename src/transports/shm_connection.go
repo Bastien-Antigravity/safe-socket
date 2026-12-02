@@ -31,31 +31,35 @@ import (
 	"github.com/edsrzf/mmap-go"
 )
 
-// SPSC Ring Buffer Layout:
-// [0-7]   : Head (Consumer Index) - uint64
-// [8-15]  : Tail (Producer Index) - uint64
-// [16-...] : Data Buffer
+// SPSC Ring Buffer Header Layout (128-byte cache-line isolated per atomic cursor):
+// [0]   : HeadA          [512] : ServerStatus (+ ServerPID @520)
+// [128] : TailA          [640] : ClientStatus (+ ClientPID @648)
+// [256] : HeadB          [768] : ServerActivity
+// [384] : TailB          [896] : ClientActivity
+// [1024-...] : Ring Data Buffers (Buffer A then Buffer B)
 
 const (
 	// Bidirectional: Two buffers of 32MB each
 	BufferDataSize = 32 * 1024 * 1024 // 32 MB per direction
-	MetaSize       = 128              // Header size
+	MetaSize       = 1024             // 8 cache-line padded atomic slots (128B stride)
 	TotalSize      = MetaSize + (BufferDataSize * 2)
 )
 
-// Metadata Offsets
+// Metadata Offsets (128-byte aligned to avoid false sharing on Apple Silicon & x86_64)
 const (
 	// Buffer A (Client -> Server)
 	OffsetHeadA = 0
-	OffsetTailA = 8
+	OffsetTailA = 128
 	// Buffer B (Server -> Client)
-	OffsetHeadB = 16
-	OffsetTailB = 24
+	OffsetHeadB = 256
+	OffsetTailB = 384
 
-	OffsetServerStatus   = 32
-	OffsetClientStatus   = 40
-	OffsetServerActivity = 48
-	OffsetClientActivity = 56
+	OffsetServerStatus   = 512
+	OffsetServerPID      = 520
+	OffsetClientStatus   = 640
+	OffsetClientPID      = 648
+	OffsetServerActivity = 768
+	OffsetClientActivity = 896
 )
 
 // Status Values
@@ -80,6 +84,8 @@ type ShmTransport struct {
 	ClientStatus             *uint64
 	MyActivity               *uint64
 	PeerActivity             *uint64
+	MyPID                    *uint64
+	PeerPID                  *uint64
 	lastObservedPeerActivity uint64
 	readDeadline             atomic.Int64
 	writeDeadline            atomic.Int64
@@ -96,13 +102,15 @@ type ShmTransport struct {
 
 func NewShmTransport(f *os.File, m mmap.MMap, role string, timeout time.Duration) *ShmTransport {
 	srvStatus := (*uint64)(unsafe.Pointer(&m[OffsetServerStatus]))
+	srvPID := (*uint64)(unsafe.Pointer(&m[OffsetServerPID]))
 	cliStatus := (*uint64)(unsafe.Pointer(&m[OffsetClientStatus]))
+	cliPID := (*uint64)(unsafe.Pointer(&m[OffsetClientPID]))
 	srvActivity := (*uint64)(unsafe.Pointer(&m[OffsetServerActivity]))
 	cliActivity := (*uint64)(unsafe.Pointer(&m[OffsetClientActivity]))
 
 	var pHead, pTail, cHead, cTail *uint64
 	var pData, cData []byte
-	var myActivity, peerActivity *uint64
+	var myActivity, peerActivity, myPID, peerPID *uint64
 
 	// Buffer A is [MetaSize : MetaSize + BufferDataSize]
 	// Buffer B is [MetaSize + BufferDataSize : TotalSize]
@@ -119,6 +127,8 @@ func NewShmTransport(f *os.File, m mmap.MMap, role string, timeout time.Duration
 		cData = bufB
 		myActivity = cliActivity
 		peerActivity = srvActivity
+		myPID = cliPID
+		peerPID = srvPID
 	} else {
 		// Server writes to B, reads from A
 		pHead = (*uint64)(unsafe.Pointer(&m[OffsetHeadB]))
@@ -129,6 +139,8 @@ func NewShmTransport(f *os.File, m mmap.MMap, role string, timeout time.Duration
 		cData = bufA
 		myActivity = srvActivity
 		peerActivity = cliActivity
+		myPID = srvPID
+		peerPID = cliPID
 	}
 
 	t := &ShmTransport{
@@ -145,6 +157,8 @@ func NewShmTransport(f *os.File, m mmap.MMap, role string, timeout time.Duration
 		ClientStatus:             cliStatus,
 		MyActivity:               myActivity,
 		PeerActivity:             peerActivity,
+		MyPID:                    myPID,
+		PeerPID:                  peerPID,
 		lastObservedPeerActivity: atomic.LoadUint64(peerActivity),
 		idleTimeout:              timeout,
 		unmapped:                 &atomic.Bool{},
@@ -176,6 +190,8 @@ func (t *ShmTransport) newSessionHandle(timeout time.Duration, onClose func() er
 		ClientStatus:             t.ClientStatus,
 		MyActivity:               t.MyActivity,
 		PeerActivity:             t.PeerActivity,
+		MyPID:                    t.MyPID,
+		PeerPID:                  t.PeerPID,
 		lastObservedPeerActivity: atomic.LoadUint64(t.PeerActivity),
 		idleTimeout:              timeout,
 		unmapped:                 t.unmapped,
@@ -192,15 +208,33 @@ func (t *ShmTransport) newSessionHandle(timeout time.Duration, onClose func() er
 func shmSpinWait(spin *int) {
 	*spin++
 	switch {
-	case *spin <= 16:
+	case *spin <= 32:
 		runtime.Gosched()
-	case *spin <= 64:
-		time.Sleep(1 * time.Microsecond)
+	case *spin <= 96:
+		time.Sleep(5 * time.Microsecond)
 	case *spin <= 256:
-		time.Sleep(10 * time.Microsecond)
-	default:
 		time.Sleep(50 * time.Microsecond)
+	case *spin <= 512:
+		time.Sleep(250 * time.Microsecond)
+	default:
+		time.Sleep(1 * time.Millisecond)
 	}
+}
+
+func (t *ShmTransport) isPeerDead() bool {
+	if t.PeerPID == nil {
+		return false
+	}
+	peerPID := atomic.LoadUint64(t.PeerPID)
+	if peerPID == 0 || isProcessAlive(peerPID) {
+		return false
+	}
+	if t.Role == "client" && t.ServerStatus != nil {
+		atomic.StoreUint64(t.ServerStatus, StatusIdle)
+	} else if t.Role == "server" && t.ClientStatus != nil {
+		atomic.StoreUint64(t.ClientStatus, StatusIdle)
+	}
+	return true
 }
 
 func (t *ShmTransport) refreshReadDeadline() {
@@ -299,6 +333,10 @@ func (t *ShmTransport) Write(p []byte) (n int, err error) {
 		head := atomic.LoadUint64(t.ProduceHead)
 
 		if tail-head+totalLen > BufferDataSize {
+			if spin >= 64 && spin%64 == 0 && t.isPeerDead() {
+				t.mmapMu.RUnlock()
+				return 0, io.ErrClosedPipe
+			}
 			t.mmapMu.RUnlock()
 			wd := t.writeDeadline.Load()
 			if wd > 0 && time.Now().UnixNano() > wd {
@@ -378,10 +416,10 @@ func (t *ShmTransport) readFrame(dst []byte, allocate bool) ([]byte, int, error)
 
 		// Check if we have at least the 4-byte header
 		if tail-head < 4 {
-			// Check if peer cleanly closed the connection
+			// Check if peer cleanly closed the connection or crashed unexpectedly
 			peerClosed := (t.Role == "client" && atomic.LoadUint64(t.ServerStatus) == StatusIdle) ||
 				(t.Role == "server" && atomic.LoadUint64(t.ClientStatus) == StatusIdle)
-			if peerClosed {
+			if peerClosed || (spin >= 64 && spin%64 == 0 && t.isPeerDead()) {
 				t.mmapMu.RUnlock()
 				return nil, 0, io.EOF
 			}
@@ -414,6 +452,10 @@ func (t *ShmTransport) readFrame(dst []byte, allocate bool) ([]byte, int, error)
 
 		// 2. Check if entire frame is available
 		if tail-head < 4+length {
+			if spin >= 64 && spin%64 == 0 && t.isPeerDead() {
+				t.mmapMu.RUnlock()
+				return nil, 0, io.EOF
+			}
 			t.mmapMu.RUnlock()
 			rd := t.readDeadline.Load()
 			if rd > 0 && time.Now().UnixNano() > rd {

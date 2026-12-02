@@ -24,7 +24,11 @@ import (
 	"github.com/Bastien-Antigravity/safe-socket/src/interfaces"
 	"github.com/Bastien-Antigravity/safe-socket/src/models"
 	"github.com/Bastien-Antigravity/safe-socket/src/schemas"
+	"github.com/Bastien-Antigravity/safe-socket/src/transports"
 )
+
+// ErrFrameTooLarge is returned when an incoming frame header exceeds MaxPayloadSize.
+var ErrFrameTooLarge = transports.ErrFrameTooLarge
 
 // Socket is an alias for the unified Facade to simplify usage.
 type Socket = interfaces.Socket

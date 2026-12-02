@@ -62,6 +62,9 @@ func ConnectShm(path string, timeout time.Duration) (interfaces.TransportConnect
 	atomic.StoreUint64(t.ConsumeHead, 0)
 	atomic.StoreUint64(t.ConsumeTail, 0)
 	atomic.StoreUint64(t.MyActivity, uint64(time.Now().UnixNano()))
+	if t.MyPID != nil {
+		atomic.StoreUint64(t.MyPID, uint64(os.Getpid()))
+	}
 
 	// Signal presence to listener
 	atomic.StoreUint64(t.ClientStatus, StatusConnected)

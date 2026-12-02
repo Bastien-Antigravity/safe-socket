@@ -9,7 +9,8 @@ package transports
 // DATA FLOW:
 // 1. Input: Arbitrary payload byte slices from upper layers.
 // 2. Logic: Formats 4-byte big-endian length prefix; writes header followed by payload;
-//    reads framed packets with buffer pooling and size verification.
+//    reads framed packets with buffer pooling, fail-fast stream closure with
+//    ErrFrameTooLarge when exceeding MaxPayloadSize, and size verification.
 // 3. Output: Raw payload slices stripped of transport framing.
 //
 // KEY PARAMETERS:
@@ -21,6 +22,7 @@ import (
 	"bufio"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -31,12 +33,17 @@ import (
 // MaxPayloadSize defines the upper limit for incoming frames (default 64MB).
 const MaxPayloadSize = 64 * 1024 * 1024
 
+// ErrFrameTooLarge is returned when an incoming frame header exceeds MaxPayloadSize.
+var ErrFrameTooLarge = errors.New("frame payload exceeds MaxPayloadSize")
+
 // FramedTCPSocket implements interfaces.TransportConnection.
 // It uses a 4-byte BigEndian length header for every write.
 type FramedTCPSocket struct {
 	Conn                net.Conn
 	reader              *bufio.Reader
 	idleTimeoutNs       atomic.Int64
+	lastReadDeadlineNs  atomic.Int64
+	lastWriteDeadlineNs atomic.Int64
 	customReadDeadline  atomic.Bool
 	customWriteDeadline atomic.Bool
 	writeMu             sync.Mutex
@@ -52,6 +59,7 @@ func NewFramedTCPSocket(conn net.Conn, timeout time.Duration) *FramedTCPSocket {
 
 	if conn != nil {
 		s.reader = bufio.NewReader(conn)
+		_ = s.SetNoDelay(true)
 		s.refreshReadDeadline()
 		s.refreshWriteDeadline()
 	}
@@ -61,21 +69,39 @@ func NewFramedTCPSocket(conn net.Conn, timeout time.Duration) *FramedTCPSocket {
 
 func (s *FramedTCPSocket) refreshReadDeadline() {
 	timeout := time.Duration(s.idleTimeoutNs.Load())
-	if timeout > 0 && s.Conn != nil && !s.customReadDeadline.Load() {
-		_ = s.Conn.SetReadDeadline(time.Now().Add(timeout))
+	if timeout <= 0 || s.Conn == nil || s.customReadDeadline.Load() {
+		return
+	}
+	nowNs := time.Now().UnixNano()
+	prev := s.lastReadDeadlineNs.Load()
+	refreshWindow := int64(timeout - timeout/4)
+	if prev == 0 || (prev-nowNs) < refreshWindow {
+		expNs := nowNs + int64(timeout)
+		s.lastReadDeadlineNs.Store(expNs)
+		_ = s.Conn.SetReadDeadline(time.Unix(0, expNs))
 	}
 }
 
 func (s *FramedTCPSocket) refreshWriteDeadline() {
 	timeout := time.Duration(s.idleTimeoutNs.Load())
-	if timeout > 0 && s.Conn != nil && !s.customWriteDeadline.Load() {
-		_ = s.Conn.SetWriteDeadline(time.Now().Add(timeout))
+	if timeout <= 0 || s.Conn == nil || s.customWriteDeadline.Load() {
+		return
+	}
+	nowNs := time.Now().UnixNano()
+	prev := s.lastWriteDeadlineNs.Load()
+	refreshWindow := int64(timeout - timeout/4)
+	if prev == 0 || (prev-nowNs) < refreshWindow {
+		expNs := nowNs + int64(timeout)
+		s.lastWriteDeadlineNs.Store(expNs)
+		_ = s.Conn.SetWriteDeadline(time.Unix(0, expNs))
 	}
 }
 
 // SetIdleTimeout updates the internal idle timeout and refreshes current deadlines.
 func (s *FramedTCPSocket) SetIdleTimeout(d time.Duration) error {
 	s.idleTimeoutNs.Store(int64(d))
+	s.lastReadDeadlineNs.Store(0)
+	s.lastWriteDeadlineNs.Store(0)
 	s.customReadDeadline.Store(false)
 	s.customWriteDeadline.Store(false)
 	if s.Conn == nil {
@@ -156,6 +182,8 @@ func (s *FramedTCPSocket) SetWriteBuffer(bytes int) error {
 // SetDeadline sets the read and write deadlines associated with the connection.
 func (s *FramedTCPSocket) SetDeadline(t time.Time) error {
 	isCustom := !t.IsZero()
+	s.lastReadDeadlineNs.Store(0)
+	s.lastWriteDeadlineNs.Store(0)
 	s.customReadDeadline.Store(isCustom)
 	s.customWriteDeadline.Store(isCustom)
 	if s.Conn == nil {
@@ -168,6 +196,7 @@ func (s *FramedTCPSocket) SetDeadline(t time.Time) error {
 
 // SetReadDeadline sets the deadline for future Read calls.
 func (s *FramedTCPSocket) SetReadDeadline(t time.Time) error {
+	s.lastReadDeadlineNs.Store(0)
 	s.customReadDeadline.Store(!t.IsZero())
 	if s.Conn == nil {
 		return nil
@@ -179,6 +208,7 @@ func (s *FramedTCPSocket) SetReadDeadline(t time.Time) error {
 
 // SetWriteDeadline sets the deadline for future Write calls.
 func (s *FramedTCPSocket) SetWriteDeadline(t time.Time) error {
+	s.lastWriteDeadlineNs.Store(0)
 	s.customWriteDeadline.Store(!t.IsZero())
 	if s.Conn == nil {
 		return nil
@@ -289,9 +319,10 @@ func (s *FramedTCPSocket) Read(p []byte) (n int, err error) {
 		// 2. Decode Length
 		length := binary.BigEndian.Uint32(header)
 
-		// OOM PROTECTION: Reject oversized frames before allocation
+		// OOM PROTECTION: Reject oversized frames before allocation and close corrupted stream
 		if length > MaxPayloadSize {
-			return 0, io.ErrUnexpectedEOF // Or custom ErrPayloadTooLarge
+			_ = s.Conn.Close()
+			return 0, ErrFrameTooLarge
 		}
 
 		// HEARTBEAT: Length 0 frames are heartbeats. Consume and continue.
@@ -334,9 +365,10 @@ func (s *FramedTCPSocket) ReadMessage() ([]byte, error) {
 		}
 		length := binary.BigEndian.Uint32(header[:])
 
-		// OOM PROTECTION: Reject oversized frames before allocation
+		// OOM PROTECTION: Reject oversized frames before allocation and close corrupted stream
 		if length > MaxPayloadSize {
-			return nil, io.ErrUnexpectedEOF
+			_ = s.Conn.Close()
+			return nil, ErrFrameTooLarge
 		}
 
 		// HEARTBEAT: Length 0 frames are heartbeats. Consume and continue.
