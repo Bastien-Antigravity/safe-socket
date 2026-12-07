@@ -22,7 +22,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,43 +30,7 @@ import (
 	"github.com/edsrzf/mmap-go"
 )
 
-// SPSC Ring Buffer Header Layout (128-byte cache-line isolated per atomic cursor):
-// [0]   : HeadA          [512] : ServerStatus (+ ServerPID @520)
-// [128] : TailA          [640] : ClientStatus (+ ClientPID @648)
-// [256] : HeadB          [768] : ServerActivity
-// [384] : TailB          [896] : ClientActivity
-// [1024-...] : Ring Data Buffers (Buffer A then Buffer B)
-
-const (
-	// Bidirectional: Two buffers of 32MB each
-	BufferDataSize = 32 * 1024 * 1024 // 32 MB per direction
-	MetaSize       = 1024             // 8 cache-line padded atomic slots (128B stride)
-	TotalSize      = MetaSize + (BufferDataSize * 2)
-)
-
-// Metadata Offsets (128-byte aligned to avoid false sharing on Apple Silicon & x86_64)
-const (
-	// Buffer A (Client -> Server)
-	OffsetHeadA = 0
-	OffsetTailA = 128
-	// Buffer B (Server -> Client)
-	OffsetHeadB = 256
-	OffsetTailB = 384
-
-	OffsetServerStatus   = 512
-	OffsetServerPID      = 520
-	OffsetClientStatus   = 640
-	OffsetClientPID      = 648
-	OffsetServerActivity = 768
-	OffsetClientActivity = 896
-)
-
-// Status Values
-const (
-	StatusIdle      = 0
-	StatusListening = 1
-	StatusConnected = 2
-)
+// -----------------------------------------------------------------------------
 
 // ShmTransport implements a Shared Memory Ring Buffer transport.
 type ShmTransport struct {
@@ -205,55 +168,7 @@ func (t *ShmTransport) newSessionHandle(timeout time.Duration, onClose func() er
 	return s
 }
 
-func shmSpinWait(spin *int) {
-	*spin++
-	switch {
-	case *spin <= 32:
-		runtime.Gosched()
-	case *spin <= 96:
-		time.Sleep(5 * time.Microsecond)
-	case *spin <= 256:
-		time.Sleep(50 * time.Microsecond)
-	case *spin <= 512:
-		time.Sleep(250 * time.Microsecond)
-	default:
-		time.Sleep(1 * time.Millisecond)
-	}
-}
-
-func (t *ShmTransport) isPeerDead() bool {
-	if t.PeerPID == nil {
-		return false
-	}
-	peerPID := atomic.LoadUint64(t.PeerPID)
-	if peerPID == 0 || isProcessAlive(peerPID) {
-		return false
-	}
-	if t.Role == "client" && t.ServerStatus != nil {
-		atomic.StoreUint64(t.ServerStatus, StatusIdle)
-	} else if t.Role == "server" && t.ClientStatus != nil {
-		atomic.StoreUint64(t.ClientStatus, StatusIdle)
-	}
-	return true
-}
-
-func (t *ShmTransport) refreshReadDeadline() {
-	if t.idleTimeout > 0 {
-		t.readDeadline.Store(time.Now().Add(t.idleTimeout).UnixNano())
-	}
-	if t.MyActivity != nil {
-		atomic.StoreUint64(t.MyActivity, uint64(time.Now().UnixNano()))
-	}
-}
-
-func (t *ShmTransport) refreshWriteDeadline() {
-	if t.idleTimeout > 0 {
-		t.writeDeadline.Store(time.Now().Add(t.idleTimeout).UnixNano())
-	}
-	if t.MyActivity != nil {
-		atomic.StoreUint64(t.MyActivity, uint64(time.Now().UnixNano()))
-	}
-}
+// -----------------------------------------------------------------------------
 
 // SetIdleTimeout updates the internal idle timeout and refreshes current deadlines.
 func (t *ShmTransport) SetIdleTimeout(d time.Duration) error {
@@ -361,23 +276,6 @@ func (t *ShmTransport) Write(p []byte) (n int, err error) {
 		t.mmapMu.RUnlock()
 
 		return int(lenData), nil
-	}
-}
-
-// writeToRing is a helper to handle wrapped writes.
-func (t *ShmTransport) writeToRing(offset uint64, p []byte) {
-	if len(p) == 0 {
-		return
-	}
-	lenData := uint64(len(p))
-	writeIdx := offset % BufferDataSize
-
-	if writeIdx+lenData <= BufferDataSize {
-		copy(t.ProduceData[writeIdx:], p)
-	} else {
-		firstPart := BufferDataSize - writeIdx
-		copy(t.ProduceData[writeIdx:], p[:firstPart])
-		copy(t.ProduceData[0:], p[firstPart:])
 	}
 }
 
@@ -496,20 +394,6 @@ func (t *ShmTransport) readFrame(dst []byte, allocate bool) ([]byte, int, error)
 	}
 }
 
-// readFromRing is a helper to handle wrapped reads.
-func (t *ShmTransport) readFromRing(offset uint64, p []byte) {
-	lenData := uint64(len(p))
-	readIdx := offset % BufferDataSize
-
-	if readIdx+lenData <= BufferDataSize {
-		copy(p, t.ConsumeData[readIdx:readIdx+lenData])
-	} else {
-		firstPart := BufferDataSize - readIdx
-		copy(p[:firstPart], t.ConsumeData[readIdx:])
-		copy(p[firstPart:], t.ConsumeData[:lenData-firstPart])
-	}
-}
-
 // -----------------------------------------------------------------------------
 
 func (t *ShmTransport) Close() error {
@@ -553,11 +437,3 @@ func (t *ShmTransport) LocalAddr() net.Addr {
 func (t *ShmTransport) RemoteAddr() net.Addr {
 	return ShmAddr{}
 }
-
-// -----------------------------------------------------------------------------
-
-// ShmAddr implements net.Addr for Shared Memory.
-type ShmAddr struct{}
-
-func (a ShmAddr) Network() string { return "shm" }
-func (a ShmAddr) String() string  { return "memory" }

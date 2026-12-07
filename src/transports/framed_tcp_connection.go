@@ -41,6 +41,8 @@ var ErrFrameTooLarge = errors.New("frame payload exceeds MaxPayloadSize")
 type FramedTCPSocket struct {
 	Conn                net.Conn
 	reader              *bufio.Reader
+	IsTLS               bool
+	VerifiedPeerNames   []string
 	idleTimeoutNs       atomic.Int64
 	lastReadDeadlineNs  atomic.Int64
 	lastWriteDeadlineNs atomic.Int64

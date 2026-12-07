@@ -163,14 +163,18 @@ func prepareProfileAndConfig(profileName, address string, config models.SocketCo
 		}
 	}
 
-	p, err := createProfile(profileName, address, st, timeout)
+	if profileKey == "auto" || profileKey == "auto-hello" {
+		config.IsAutoProfile = true
+	}
+
+	p, err := createProfile(profileName, address, st, timeout, config.TLSMode)
 	if err != nil {
 		return nil, config, err
 	}
 	return p, config, nil
 }
 
-func createProfile(profileName, address string, st interfaces.SocketType, timeout int) (interfaces.SocketProfile, error) {
+func createProfile(profileName, address string, st interfaces.SocketType, timeout int, tlsMode string) (interfaces.SocketProfile, error) {
 	// 1. Support Compound Names (syntax: "profile:identity")
 	// If no colon is present, identity defaults to an internal fallback in the switch.
 	var identity string
@@ -181,36 +185,39 @@ func createProfile(profileName, address string, st interfaces.SocketType, timeou
 	}
 
 	switch profileKey {
-	// Intelligent auto-encryption profile: selects plain TCP for local machine, TLS for remote machine
+	// Intelligent auto-encryption profile:
+	// - Server: binds dual-mode AutoTLS listener (plaintext local + mTLS remote on one port).
+	// - Client: selects plain TCP for same-machine addresses and mTLS for remote addresses
+	//   (unless overridden by TLSMode = "strict" | "disabled").
 	case "auto-hello", "auto":
-		detector := utils.GetMachineDetector()
-		isLocal := detector.IsLocalAddress(address)
-
-		if isLocal {
+		if st == interfaces.SocketTypeServer {
 			if identity == "" {
-				if st == interfaces.SocketTypeClient {
-					identity = "TcpClient-Generic"
-				} else {
-					identity = "TcpServer-Generic"
-				}
+				identity = "AutoServer-Generic"
 			}
-			if st == interfaces.SocketTypeClient {
-				return profiles.NewTcpHelloClientProfile(identity, address, timeout), nil
-			}
-			return profiles.NewTcpHelloServerProfile(identity, address, timeout), nil
-		} else {
-			if identity == "" {
-				if st == interfaces.SocketTypeClient {
-					identity = "TlsClient-Generic"
-				} else {
-					identity = "TlsServer-Generic"
-				}
-			}
-			if st == interfaces.SocketTypeClient {
-				return profiles.NewTlsHelloClientProfile(identity, address, timeout), nil
-			}
-			return profiles.NewTlsHelloServerProfile(identity, address, timeout), nil
+			return profiles.NewAutoHelloServerProfile(identity, address, timeout), nil
 		}
+
+		mode := utils.NormalizeTLSMode(tlsMode)
+		useTLS := false
+		switch mode {
+		case "disabled":
+			useTLS = false
+		case "strict", "required":
+			useTLS = true
+		default:
+			useTLS = !utils.GetMachineDetector().IsLocalAddress(address)
+		}
+
+		if !useTLS {
+			if identity == "" {
+				identity = "TcpClient-Generic"
+			}
+			return profiles.NewTcpHelloClientProfile(identity, address, timeout), nil
+		}
+		if identity == "" {
+			identity = "TlsClient-Generic"
+		}
+		return profiles.NewTlsHelloClientProfile(identity, address, timeout), nil
 
 	case "tcp-hello":
 		// Default identities must be non-empty strings for identity-aware transports

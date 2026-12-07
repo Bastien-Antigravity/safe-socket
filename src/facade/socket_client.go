@@ -86,9 +86,21 @@ func (c *SocketClient) attemptOpen() error {
 		idleTimeout = c.Config.Deadline
 	}
 
+	profileName := ""
+	if c.Profile != nil {
+		profileName = c.Profile.GetName()
+	}
+
 	switch c.Profile.GetTransport() {
 	case interfaces.TransportTLS:
-		conn, err = transports.ConnectTLS(c.Profile.GetAddress(), connectTimeout, c.Config.CertFile, c.Config.KeyFile, c.Config.CAFile, c.Config.ServerName, c.Config.InsecureSkipVerify)
+		utils.ResolveDefaultTLSFiles(profileName, &c.Config)
+		tlsMode := utils.NormalizeTLSMode(c.Config.TLSMode)
+		if c.Config.IsAutoProfile && tlsMode == "auto" && !utils.FileExists(c.Config.CAFile) && !utils.FileExists(c.Config.CertFile) && !c.Config.InsecureSkipVerify {
+			// Unprovisioned zero-cert dev environment: dial plaintext only when no Fleet CA/certs exist on disk.
+			conn, err = transports.Connect(c.Profile.GetAddress(), connectTimeout)
+		} else {
+			conn, err = transports.ConnectTLS(c.Profile.GetAddress(), connectTimeout, c.Config.CertFile, c.Config.KeyFile, c.Config.CAFile, c.Config.ServerName, c.Config.InsecureSkipVerify)
+		}
 	case interfaces.TransportFramedTCP:
 		conn, err = transports.Connect(c.Profile.GetAddress(), connectTimeout)
 	case interfaces.TransportShm:
@@ -154,10 +166,6 @@ func (c *SocketClient) attemptOpen() error {
 	}
 
 	hbConn := NewHeartbeatConnection(conn, heartbeatInterval)
-	profileName := ""
-	if c.Profile != nil {
-		profileName = c.Profile.GetName()
-	}
 	trackedConn := WrapConnectionWithTelemetry(
 		hbConn,
 		"client",

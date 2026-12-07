@@ -1,7 +1,3 @@
-# Metadata
-- Version: 0.0.1
-- Classification: Library
-
 ---
 microservice: safe-socket
 type: dna
@@ -12,7 +8,12 @@ tags:
 - '#type/dna'
 - '#state/active'
 ---
+
 # 🧬 Project DNA: safe-socket
+
+## Metadata
+- Version: 0.0.1
+- Classification: Library
 
 ## 🎯 High-Level Intent (BDD)
 - **Goal**: Provide a secure, high-performance socket library with built-in encryption and reliability features.

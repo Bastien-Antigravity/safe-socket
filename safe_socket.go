@@ -204,6 +204,8 @@ type (
 
 const (
 	TransportFramedTCP = interfaces.TransportFramedTCP
+	TransportTLS       = interfaces.TransportTLS
+	TransportAutoTLS   = interfaces.TransportAutoTLS
 	TransportUDP       = interfaces.TransportUDP
 	TransportSHM       = interfaces.TransportShm
 )

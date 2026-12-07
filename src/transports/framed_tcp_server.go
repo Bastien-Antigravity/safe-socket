@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/Bastien-Antigravity/safe-socket/src/interfaces"
+	"github.com/Bastien-Antigravity/safe-socket/src/utils"
 )
 
 // FramedTCPListener implements interfaces.TransportListener.
@@ -39,8 +40,28 @@ func (l *FramedTCPListener) Accept() (interfaces.TransportConnection, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	var isTLS bool
+	var verifiedPeerNames []string
+	if tlsConn, ok := conn.(*tls.Conn); ok {
+		hsTimeout := l.Timeout
+		if hsTimeout <= 0 || hsTimeout > 5*time.Second {
+			hsTimeout = 5 * time.Second
+		}
+		_ = tlsConn.SetDeadline(time.Now().Add(hsTimeout))
+		if hsErr := tlsConn.Handshake(); hsErr != nil {
+			_ = tlsConn.Close()
+			return nil, fmt.Errorf("TLS server handshake failed from %s: %w", conn.RemoteAddr(), hsErr)
+		}
+		_ = tlsConn.SetDeadline(time.Time{})
+		isTLS = true
+		verifiedPeerNames = utils.ExtractVerifiedCertIdentities(tlsConn.ConnectionState())
+	}
+
 	// Wrap the raw net.Conn in our FramedTCPSocket
 	socket := NewFramedTCPSocket(conn, l.Timeout)
+	socket.IsTLS = isTLS
+	socket.VerifiedPeerNames = verifiedPeerNames
 
 	// Apply TCP Optimizations
 	_ = socket.SetKeepAlive(30 * time.Second)
@@ -92,6 +113,7 @@ func ListenTLS(address string, timeout time.Duration, certFile, keyFile, caFile 
 
 	tlsConfig := &tls.Config{
 		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
 	}
 
 	// Load CA if provided (for mTLS)
@@ -101,7 +123,9 @@ func ListenTLS(address string, timeout time.Duration, certFile, keyFile, caFile 
 			return nil, fmt.Errorf("failed to read CA file: %w", err)
 		}
 		caCertPool := x509.NewCertPool()
-		caCertPool.AppendCertsFromPEM(caCert)
+		if !caCertPool.AppendCertsFromPEM(caCert) {
+			return nil, fmt.Errorf("failed to parse CA PEM from %s", caFile)
+		}
 		tlsConfig.ClientCAs = caCertPool
 		tlsConfig.ClientAuth = tls.RequireAndVerifyClientCert
 	}

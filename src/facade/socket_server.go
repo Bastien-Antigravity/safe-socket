@@ -79,7 +79,19 @@ func (s *SocketServer) Listen() error {
 	timeout := time.Duration(s.Profile.GetConnectTimeout()) * time.Millisecond
 
 	switch s.Profile.GetTransport() {
+	case interfaces.TransportAutoTLS:
+		utils.ResolveDefaultTLSFiles(s.Profile.GetName(), &s.Config)
+		ln, err = transports.ListenAutoTLS(
+			s.Profile.GetAddress(),
+			timeout,
+			s.Config.TLSMode,
+			s.Config.CertFile,
+			s.Config.KeyFile,
+			s.Config.CAFile,
+			s.Config.VerifyClient,
+		)
 	case interfaces.TransportTLS:
+		utils.ResolveDefaultTLSFiles(s.Profile.GetName(), &s.Config)
 		ln, err = transports.ListenTLS(s.Profile.GetAddress(), timeout, s.Config.CertFile, s.Config.KeyFile, s.Config.CAFile)
 	case interfaces.TransportFramedTCP:
 		ln, err = transports.Listen(s.Profile.GetAddress(), timeout)
@@ -206,6 +218,15 @@ func (s *SocketServer) Accept() (interfaces.TransportConnection, error) {
 
 			if helloMsg != nil {
 				peerName, _ = helloMsg.FromName()
+			}
+
+			// Cryptographically bind HelloMsg.FromName to verified mTLS peer certificate identity (CN / SPIFFE URI SAN).
+			if tcpSock := extractFramedTCPSocket(conn); tcpSock != nil && tcpSock.IsTLS && len(tcpSock.VerifiedPeerNames) > 0 {
+				if !utils.MatchesVerifiedIdentity(peerName, tcpSock.VerifiedPeerNames) {
+					_ = conn.Close()
+					s.Logger.Warning(fmt.Sprintf("Inbound client mTLS identity mismatch: HelloMsg %q does not match verified certificate %v", peerName, tcpSock.VerifiedPeerNames))
+					return nil, fmt.Errorf("inbound client mTLS identity mismatch: HelloMsg %q does not match verified certificate %v", peerName, tcpSock.VerifiedPeerNames)
+				}
 			}
 
 			// Wrap with identity
@@ -370,6 +391,34 @@ func (c *trackingConnection) Close() error {
 		c.onClose()
 	})
 	return err
+}
+
+// -----------------------------------------------------------------------------
+
+func extractFramedTCPSocket(conn interfaces.TransportConnection) *transports.FramedTCPSocket {
+	for conn != nil {
+		if framed, ok := conn.(*transports.FramedTCPSocket); ok {
+			return framed
+		}
+		if tracked, ok := conn.(*trackingConnection); ok {
+			conn = tracked.TransportConnection
+			continue
+		}
+		if hs, ok := conn.(*HandshakeConnection); ok {
+			conn = hs.TransportConnection
+			continue
+		}
+		if hb, ok := conn.(*HeartbeatConnection); ok {
+			conn = hb.TransportConnection
+			continue
+		}
+		if tel, ok := conn.(*TelemetryConnection); ok {
+			conn = tel.TransportConnection
+			continue
+		}
+		return nil
+	}
+	return nil
 }
 
 // -----------------------------------------------------------------------------

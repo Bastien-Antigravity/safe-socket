@@ -92,3 +92,41 @@ func NewTlsHelloServerProfile(name, address string, timeout int) *TlsHelloServer
 		},
 	}
 }
+
+// -----------------------------------------------------------------------------
+// Dual-Mode Auto-TLS Server Profiles (Plaintext Local + mTLS Remote on One Port)
+// -----------------------------------------------------------------------------
+
+type AutoServerProfile struct {
+	BaseProfile
+}
+
+func NewAutoServerProfile(name, address string, timeout int) *AutoServerProfile {
+	return &AutoServerProfile{
+		BaseProfile: BaseProfile{
+			Name:           name,
+			Address:        address,
+			Transport:      interfaces.TransportAutoTLS,
+			Protocol:       interfaces.ProtocolNone,
+			ConnectTimeout: timeout,
+		},
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+type AutoHelloServerProfile struct {
+	BaseProfile
+}
+
+func NewAutoHelloServerProfile(name, address string, timeout int) *AutoHelloServerProfile {
+	return &AutoHelloServerProfile{
+		BaseProfile: BaseProfile{
+			Name:           name,
+			Address:        address,
+			Transport:      interfaces.TransportAutoTLS,
+			Protocol:       interfaces.ProtocolHello,
+			ConnectTimeout: timeout,
+		},
+	}
+}

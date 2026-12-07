@@ -56,4 +56,7 @@ type SocketConfig struct {
 	CAFile             string
 	ServerName         string
 	InsecureSkipVerify bool
+	TLSMode            string
+	VerifyClient       *bool
+	IsAutoProfile      bool
 }

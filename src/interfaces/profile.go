@@ -21,6 +21,7 @@ type TransportType string
 const (
 	TransportFramedTCP TransportType = "FramedTCP"
 	TransportTLS       TransportType = "TLS"
+	TransportAutoTLS   TransportType = "AutoTLS"
 	TransportShm       TransportType = "SharedMemory"
 	TransportUDP       TransportType = "UDP"
 )

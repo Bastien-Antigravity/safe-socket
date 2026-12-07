@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/Bastien-Antigravity/safe-socket/src/interfaces"
+	"github.com/Bastien-Antigravity/safe-socket/src/utils"
 )
 
 // -----------------------------------------------------------------------------
@@ -39,6 +40,7 @@ func Connect(address string, timeout time.Duration) (interfaces.TransportConnect
 // ConnectTLS dialer helper for TLS-wrapped FramedTCPSocket.
 func ConnectTLS(address string, timeout time.Duration, certFile, keyFile, caFile, serverName string, skipVerify bool) (interfaces.TransportConnection, error) {
 	tlsConfig := &tls.Config{
+		MinVersion:         tls.VersionTLS12,
 		ServerName:         serverName,
 		InsecureSkipVerify: skipVerify,
 	}
@@ -59,7 +61,9 @@ func ConnectTLS(address string, timeout time.Duration, certFile, keyFile, caFile
 			return nil, fmt.Errorf("failed to read CA file: %w", err)
 		}
 		caCertPool := x509.NewCertPool()
-		caCertPool.AppendCertsFromPEM(caCert)
+		if !caCertPool.AppendCertsFromPEM(caCert) {
+			return nil, fmt.Errorf("failed to parse CA PEM from %s", caFile)
+		}
 		tlsConfig.RootCAs = caCertPool
 	}
 
@@ -70,7 +74,12 @@ func ConnectTLS(address string, timeout time.Duration, certFile, keyFile, caFile
 		return nil, err
 	}
 
-	return wrapTCP(conn, timeout), nil
+	socket := wrapTCP(conn, timeout)
+	if framed, ok := socket.(*FramedTCPSocket); ok {
+		framed.IsTLS = true
+		framed.VerifiedPeerNames = utils.ExtractVerifiedCertIdentities(conn.ConnectionState())
+	}
+	return socket, nil
 }
 
 func wrapTCP(conn net.Conn, timeout time.Duration) interfaces.TransportConnection {
