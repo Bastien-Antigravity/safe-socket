@@ -197,19 +197,6 @@ func WrapConnectionWithTelemetry(
 	return NewTelemetryConnection(conn, role, transport, profileName, peerName, localAddr, remoteAddr)
 }
 
-// wrapConnectionWithTelemetry is an internal alias matching the AGENTS.md rule naming.
-func wrapConnectionWithTelemetry(
-	conn interfaces.TransportConnection,
-	role string,
-	transport string,
-	profileName string,
-	peerName string,
-	localAddr string,
-	remoteAddr string,
-) interfaces.TransportConnection {
-	return WrapConnectionWithTelemetry(conn, role, transport, profileName, peerName, localAddr, remoteAddr)
-}
-
 // -----------------------------------------------------------------------------
 
 // TelemetryConnection decorates a TransportConnection with lock-free atomic telemetry.

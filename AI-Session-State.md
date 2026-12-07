@@ -38,3 +38,6 @@ Status: Active / Ready
 ## 2026-12-07 — Native `auto` Mode Unprovisioned Pre-Populated TLS Fix
 - Exported `utils.FileExists` and updated `ListenAutoTLS` + `SocketClient.attemptOpen()` so pre-populated nonexistent `/etc/bastien/tls/*.crt` paths in `native.yaml` degrade cleanly to local `tcp-hello` in `tls_mode: "auto"`, while partial/corrupt files or `strict`/`remote_only` modes still fail fast.
 - Added `TestAutoHelloServer_BootsCleanlyWhenPrepopulatedTLSPathsMissingInAutoMode` and rebuilt `libsafesocket.dylib`.
+
+## 2026-12-07 — Dead-Code Pruning (`staticcheck U1000`)
+- Removed unused unexported `wrapConnectionWithTelemetry` alias in `src/facade/telemetry_wrapper.go` and aligned `AGENTS.md` to `WrapConnectionWithTelemetry` / `WrapSocketWithTelemetry`.
