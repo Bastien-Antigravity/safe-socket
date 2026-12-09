@@ -41,3 +41,6 @@ Status: Active / Ready
 
 ## 2026-12-07 — Dead-Code Pruning (`staticcheck U1000`)
 - Removed unused unexported `wrapConnectionWithTelemetry` alias in `src/facade/telemetry_wrapper.go` and aligned `AGENTS.md` to `WrapConnectionWithTelemetry` / `WrapSocketWithTelemetry`.
+
+## 2026-12-09 (CI Hotfix) — Self-Contained `libsafesocket.h`
+- Inlined `helpers.h` error prototypes (`#ifndef HELPERS_H` with `extern "C"` C++ guards) directly into `cmd/libsafesocket/main.go` and regenerated `safesock/libsafesocket/libsafesocket.h` so external C/C++ consumers never fail on relative `#include "../../src/cgo_bridge/helpers.h"`.

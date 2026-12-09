@@ -25,7 +25,21 @@ extern const char *_GoStringPtr(_GoString_ s);
 
 #include <stdlib.h>
 #include <string.h>
-#include "../../src/cgo_bridge/helpers.h"
+
+#ifndef HELPERS_H
+#define HELPERS_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+char* get_socket_error(void);
+void set_socket_error(const char* err);
+void free_socket_error(char* ptr);
+#ifdef __cplusplus
+}
+#endif
+
+#endif
 
 #line 1 "cgo-generated-wrapper"
 
