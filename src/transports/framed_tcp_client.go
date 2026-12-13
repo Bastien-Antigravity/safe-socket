@@ -15,6 +15,7 @@ package transports
 // =============================================================================
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -30,15 +31,36 @@ import (
 
 // Connect dialer helper for FramedTCPSocket.
 func Connect(address string, timeout time.Duration) (interfaces.TransportConnection, error) {
-	conn, err := net.DialTimeout("tcp", address, timeout)
+	return ConnectContext(context.Background(), address, timeout)
+}
+
+// -----------------------------------------------------------------------------
+
+// ConnectContext dials a cleartext FramedTCPSocket honoring ctx cancellation and timeout.
+func ConnectContext(ctx context.Context, address string, timeout time.Duration) (interfaces.TransportConnection, error) {
+	dialer := &net.Dialer{Timeout: timeout}
+	conn, err := dialer.DialContext(ctx, "tcp", address)
 	if err != nil {
 		return nil, err
 	}
 	return wrapTCP(conn, timeout), nil
 }
 
+// -----------------------------------------------------------------------------
+
 // ConnectTLS dialer helper for TLS-wrapped FramedTCPSocket.
 func ConnectTLS(address string, timeout time.Duration, certFile, keyFile, caFile, serverName string, skipVerify bool) (interfaces.TransportConnection, error) {
+	return ConnectTLSContext(context.Background(), address, timeout, certFile, keyFile, caFile, serverName, skipVerify)
+}
+
+// -----------------------------------------------------------------------------
+
+// ConnectTLSContext dials a TLS-wrapped FramedTCPSocket honoring ctx cancellation and timeout.
+func ConnectTLSContext(ctx context.Context, address string, timeout time.Duration, certFile, keyFile, caFile, serverName string, skipVerify bool) (interfaces.TransportConnection, error) {
+	if (certFile != "") != (keyFile != "") {
+		return nil, fmt.Errorf("TLS client requires both certFile and keyFile when client certificate is configured")
+	}
+
 	tlsConfig := &tls.Config{
 		MinVersion:         tls.VersionTLS12,
 		ServerName:         serverName,
@@ -67,17 +89,22 @@ func ConnectTLS(address string, timeout time.Duration, certFile, keyFile, caFile
 		tlsConfig.RootCAs = caCertPool
 	}
 
-	// 3. Dial with TLS
-	dialer := &net.Dialer{Timeout: timeout}
-	conn, err := tls.DialWithDialer(dialer, "tcp", address, tlsConfig)
+	// 3. Dial with TLS honoring context cancellation
+	tlsDialer := &tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: timeout},
+		Config:    tlsConfig,
+	}
+	rawConn, err := tlsDialer.DialContext(ctx, "tcp", address)
 	if err != nil {
 		return nil, err
 	}
 
-	socket := wrapTCP(conn, timeout)
+	socket := wrapTCP(rawConn, timeout)
 	if framed, ok := socket.(*FramedTCPSocket); ok {
 		framed.IsTLS = true
-		framed.VerifiedPeerNames = utils.ExtractVerifiedCertIdentities(conn.ConnectionState())
+		if tlsConn, ok := rawConn.(*tls.Conn); ok {
+			framed.VerifiedPeerNames = utils.ExtractVerifiedCertIdentities(tlsConn.ConnectionState())
+		}
 	}
 	return socket, nil
 }

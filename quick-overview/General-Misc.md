@@ -23,39 +23,42 @@ go get github.com/Bastien-Antigravity/safe-socket
 
 | Profile | Transport | Protocol | Address Format | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `"tcp"` | TCP | None | `IP:Port` | Raw TCP stream. |
-| `"tcp-hello"` | TCP | Hello | `IP:Port` | TCP + Identity Handshake. |
-| `"udp"` | UDP | None | `IP:Port` | Raw UDP packets. |
-| `"udp-hello"` | UDP | Hello | `IP:Port` | Stateless Envelope (Identity + Payload). |
-| `"shm"` | SHM | None | File Path | Raw Memory Mapped File. |
-| `"shm-hello"` | SHM | Hello | File Path | SHM + Identity Handshake. |
-| `"tls"` | TLS | None | `IP:Port` | Raw TLS stream (Encrypted TCP). |
-| `"tls-hello"` | TLS | Hello | `IP:Port` | TLS + Identity Handshake. |
-| `"auto"` | TCP or TLS | None | `IP:Port` | Local TCP vs. Remote TLS via `MachineDetector`. |
-| `"auto-hello"` | TCP or TLS | Hello | `IP:Port` | Auto-resolved TCP/TLS + Identity Handshake. |
+| `"tcp"` | Framed TCP | None | `IP:Port` | 4-byte length-prefixed TCP stream (no Hello handshake). |
+| `"tcp-hello"` | Framed TCP | Hello | `IP:Port` | Framed TCP + Cap'n Proto `HelloMsg` handshake. |
+| `"udp"` | UDP | None | `IP:Port` | Connectionless UDP datagrams (up to 64 KB; optional RUDP via `SocketConfig.Reliable`). |
+| `"udp-hello"` | UDP | Hello | `IP:Port` | Stateless `PacketEnvelope` (unauthenticated claimed `SenderID` + payload). |
+| `"shm"` | SHM | None | File Path | 4-byte length-prefixed memory-mapped ring buffer (`0600` default permissions, no Hello handshake). |
+| `"shm-hello"` | SHM | Hello | File Path | Framed SHM ring buffer + Cap'n Proto `HelloMsg` handshake. |
+| `"tls"` | Framed TLS | None | `IP:Port` | 4-byte length-prefixed TLS stream (no Hello handshake). |
+| `"tls-hello"` | Framed TLS | Hello | `IP:Port` | Framed TLS + Cap'n Proto `HelloMsg` handshake (with mTLS CN/SPIFFE binding when client cert is verified). |
+| `"auto"` | Auto (TCP / TLS) | Hello | `IP:Port` | Alias for `"auto-hello"`: local `tcp-hello` vs. remote mTLS `tls-hello` (`AutoTLSListener` on server). |
+| `"auto-hello"` | Auto (TCP / TLS) | Hello | `IP:Port` | Dual-mode `AutoTLSListener` on server; local plaintext / remote mandatory TLS on client via `MachineDetector`. |
 
 ## TLS Configuration
 
-When using `tls` or `tls-hello` profiles, you must provide certificates via `models.SocketConfig`:
+When using `tls`, `tls-hello`, `auto`, or `auto-hello` profiles, configure TLS via `models.SocketConfig` (or allow cold-path auto-discovery via `BASTIEN_TLS_CA`, `BASTIEN_TLS_CERT`, `BASTIEN_TLS_KEY`, `BASTIEN_TLS_DIR`, or `/etc/bastien/tls`):
 
-- **`CertFile`**: Path to the public certificate (.crt, .pem).
-- **`KeyFile`**: Path to the private key (.key).
-- **`CAFile`**: Path to a CA bundle for verifying peers (required for mTLS).
-- **`ServerName`**: Expected hostname (used for SNI validation on clients).
-- **`InsecureSkipVerify`**: If true, skips certificate chain and hostname validation (not recommended for production).
+- **`TLSMode`**: Policy governing plaintext vs. TLS (`"auto"`, `"remote_only"`, `"strict"`, `"required"`, `"disabled"`; empty defaults to `BASTIEN_TLS_MODE` or `"auto"`; unknown values fail fast with `ErrInvalidTLSMode`).
+- **`CertFile`**: Path to the PEM certificate (`.crt`, `.pem`).
+- **`KeyFile`**: Path to the PEM private key (`.key`).
+- **`CAFile`**: Path to the CA bundle used to verify peers (enables mTLS `RequireAndVerifyClientCert` on servers unless `VerifyClient` is explicitly `false`).
+- **`VerifyClient`**: Optional `*bool` controlling mTLS client certificate enforcement (setting `true` without `CAFile` fails fast).
+- **`RequireVerifiedIdentity`**: When `true`, rejects connections that do not achieve `PeerAuthServiceAuthenticated` (fails fast on non-TLS transports or `TLSMode: "disabled"`).
+- **`ServerName`**: Expected hostname for client SNI / certificate validation.
+- **`InsecureSkipVerify`**: If `true`, skips server certificate chain and hostname validation (testing only).
 
 ## Polyglot SDK (CGO Bridge)
 
-The core Go engine is exposed via a CGO bridge, providing high-level bindings for multiple languages:
+The core Go engine is exposed via a validated CGO C ABI (`libsafesocket`, `SAFE_SOCKET_ABI_VERSION = 1`), providing native wrappers in:
 
-- **[Python](./safesock/python)**: Type-safe wrapper.
-- **[Rust](./safesock/rust)**: Memory-safe RAII wrapper.
-- **[C++](./safesock/cpp)**: Modern header-only wrapper.
-- **[VBA](./safesock/vba)**: High-performance access for MS Office.
+- **[Python](../safesock/python)**: `ctypes` wrapper.
+- **[Rust](../safesock/rust)**: RAII `libloading` wrapper.
+- **[C++](../safesock/cpp)**: Header-only C++14+ RAII wrapper.
+- **[VBA](../safesock/vba)**: 64-bit `PtrSafe` module for MS Office.
 
-## Unified Hybrid Timeout Matrix (`ResolveHybridTimeouts`)
+## Unified Hybrid Timeout Matrix (`ResolveHybridTimeouts` / `ResolveRuntimeConfig`)
 
-`Create`, `CreateClient`, `CreateServer`, and `CreateHybrid` share the canonical `ResolveHybridTimeouts` matrix unless overridden via explicit `SocketConfig`:
+`Create`, `CreateClient`, `CreateServer`, and `CreateHybrid` share the canonical `ResolveHybridTimeouts` / `ResolveRuntimeConfig` policy unless overridden via explicit `SocketConfig`:
 
 | Condition / Role | Handshake Timeout | Data Deadline (Idle) | Heartbeat Interval |
 | :--- | :--- | :--- | :--- |
@@ -68,11 +71,19 @@ The core Go engine is exposed via a CGO bridge, providing high-level bindings fo
 
 ## Project Structure
 
-- `cmd/libsafesocket`: CGO bridge implementation.
-- `cmd/test`: Integration and scenario tests.
-- `safesock/`: Foreign language bindings.
-- `src/`: Core Go implementation.
-    - `facade/`: Public API implementation.
-    - `factory/`: Socket instantiation logic.
-    - `protocols/`: Handshake and framing logic.
-    - `transports/`: I/O implementations (TCP, UDP, SHM).
+- `safe_socket.go`: Root public Go facade, error sentinels, `GetIdentity`, `GetPeerVerification`, and telemetry exports.
+- `auto_tls_test.go` & `benchmarks_test.go`: Dual-mode mTLS verification matrix and end-to-end transport/concurrency benchmarks.
+- `cmd/libsafesocket/`: CGO C ABI v1 shared library entry point (`libsafesocket`).
+- `cmd/test/`: Integration, deadline, probe-resilience, heartbeat-audit, and concurrency stress tests.
+- `safesock/`: Foreign-language SDK wrappers (`python/`, `rust/`, `cpp/`, `vba/`) and generated `libsafesocket/` artifacts.
+- `src/`: Core Go packages:
+    - `cgo_bridge/`: Handle registry, input validation, and thread-local C error bridge.
+    - `facade/`: `SocketClient`, `SocketServer`, `HeartbeatConnection`, `ReliableConnection`, `HandshakeConnection`, `EnvelopedConnection`, and `TelemetryConnection`.
+    - `factory/`: Profile parsing and cold-path validation.
+    - `interfaces/`: `Socket`, `ClientSocket`, `ServerSocket`, `TransportConnection`, `BoundedMessageReader`, `Logger`.
+    - `models/`: `SocketConfig`, `ResolvedSocketConfig`, `ResolveHybridTimeouts`, `ResolveRuntimeConfig`, `PeerVerification`.
+    - `profiles/`: Concrete profile definitions for TCP, TLS, AutoTLS, UDP, and SHM.
+    - `protocols/`: Cap'n Proto `HelloProtocol` handshake and UDP `PacketEnvelope` codec.
+    - `schemas/`: Cap'n Proto `messages.capnp` and generated Go bindings.
+    - `transports/`: Framed TCP, TLS, `AutoTLSListener`, UDP demuxer, and SHM ring buffer (`shm_ring.go` / `shm_connection.go`).
+    - `utils/`: `MachineDetector` and cold-path X.509 / SPIFFE TLS helpers (`tls_resolver.go`).

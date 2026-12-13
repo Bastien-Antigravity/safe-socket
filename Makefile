@@ -1,7 +1,7 @@
 VERSION := $(strip $(shell cat VERSION.txt))
 $(if $(VERSION),,$(error VERSION.txt is missing or empty))
 
-.PHONY: all build build-lib core test verify-standalone version clean
+.PHONY: all build build-lib core test verify-standalone verify-abi version clean
 
 all: build
 
@@ -12,6 +12,15 @@ verify-standalone:
 	@echo "Verifying standalone Go build & tests (GOWORK=off)..."
 	GOWORK=off go build ./...
 	GOWORK=off go test ./...
+
+verify-abi: build-lib
+	@echo "Verifying canonical C ABI header and polyglot bindings..."
+	grep -q "SAFE_SOCKET_ABI_VERSION 1" safesock/libsafesocket/libsafesocket.h
+	grep -q "SafeSocket_GetABIVersion" safesock/libsafesocket/libsafesocket.h
+	grep -q "SafeSocket_ReceiveAlloc" safesock/libsafesocket/libsafesocket.h
+	grep -q "SafeSocket_FreeBuffer" safesock/libsafesocket/libsafesocket.h
+	$(MAKE) -C safesock/cpp/examples matrix_client
+	cargo check --manifest-path safesock/rust/Cargo.toml --all-targets
 
 build-lib core:
 	@echo "Building CGO shared library libsafesocket (version $(VERSION))..."

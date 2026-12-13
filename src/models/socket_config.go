@@ -15,6 +15,7 @@ package models
 // =============================================================================
 
 import (
+	"os"
 	"time"
 )
 
@@ -46,17 +47,28 @@ type SocketConfig struct {
 	// HandshakeTimeout is the time allowed for the initial connection/protocol handshake.
 	HandshakeTimeout time.Duration
 
+	// ShutdownTimeout is the maximum duration SocketServer.Close() waits for active
+	// connections to drain before force-closing them. When 0, defaults to 5s (or
+	// Deadline when 0 < Deadline < 5s for legacy compatibility). Negative forces
+	// immediate shutdown with zero drain wait.
+	ShutdownTimeout time.Duration
+
 	// Reliable enables the reliability layer for unreliable transports (UDP).
 	// When enabled, packets will include sequence numbers and expect ACKs.
 	Reliable bool
 
+	// ShmPerm sets the filesystem permission bits for newly created SHM backing files.
+	// When 0, defaults to 0600 (owner read/write only).
+	ShmPerm os.FileMode
+
 	// TLS Configuration
-	CertFile           string
-	KeyFile            string
-	CAFile             string
-	ServerName         string
-	InsecureSkipVerify bool
-	TLSMode            string
-	VerifyClient       *bool
-	IsAutoProfile      bool
+	CertFile                string
+	KeyFile                 string
+	CAFile                  string
+	ServerName              string
+	InsecureSkipVerify      bool
+	TLSMode                 string
+	VerifyClient            *bool
+	IsAutoProfile           bool
+	RequireVerifiedIdentity bool
 }

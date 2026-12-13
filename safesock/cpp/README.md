@@ -24,5 +24,4 @@ int main() {
 
 ## Integration
 
-Simply include `SafeSocket.hpp` in your project and link against `libsafesocket`.
-Ensure the `libsafesocket.h` header is in your include path.
+Include `SafeSocket.hpp` in your project and link against `libsafesocket`. `SafeSocket.hpp` includes `../libsafesocket/libsafesocket.h` relative to `safesock/cpp/`, and both `send()` and `receive()` validate empty vectors and negative `max_length` before crossing the C ABI boundary.

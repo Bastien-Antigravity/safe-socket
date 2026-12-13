@@ -22,10 +22,13 @@ tags:
 
 - [X] Refactor heartbeat logic to be profile-independent (Implemented via Facade Wrapper).
 - [X] Implement `TransportConnection` interface for all socket types.
+- [X] RC Hardening: Atomic `SocketClient` Open/Close state machine with dial cancellation, `SocketServer.ShutdownTimeout` + atomic registration, `FramedTCPSocket` read serialization & fail-closed body framing, fail-closed `auto-hello` remote TLS policy & `PeerVerification`, ordered RUDP delivery + `ErrDeliveryFailed`, UDP session reaping, SHM `0600` + exclusive `SessionGen` claim, lazy barrier `FlushTelemetry`, unified `ResolveRuntimeConfig`, and validated C ABI v1 (`SAFE_SOCKET_ABI_VERSION`).
+- [ ] `[PLANNED]` Authenticated UDP V2 envelope (HMAC/DTLS) if a future production service requires cryptographically authenticated UDP transport.
 
 ## 🧪 Testing & CI/CD
 
 - [X] Add stress tests for high-concurrency connection/disconnection.
+- [X] Add end-to-end transport & concurrency benchmark matrix (`benchmarks_test.go`) and Zone-2 `sandbox-testing` RC hardening scenarios.
 
 ## ✅ Completed
 

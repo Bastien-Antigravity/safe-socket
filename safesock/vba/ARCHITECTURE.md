@@ -10,5 +10,5 @@ The VBA SDK provides direct access to the `libsafesocket` API using Win32-style 
 
 ## Memory Management
 
-- **External Error Handling**: Since VBA lacks exceptions for DLL calls, users should check return codes (-1) and call `SafeSocket_GetSocketError` to retrieve descriptive error messages.
+- **External Error Handling**: Since VBA lacks exceptions for DLL calls, users check `-1` return codes and call `SafeSocket_GetSocketError` (which returns a `LongPtr` to the calling thread's `_Thread_local` error string) and can inspect ABI compatibility with `SafeSocket_GetABIVersion` (`1`).
 - **String Handling**: VBA `String` is passed as a null-terminated ANSI string to the C bridge.

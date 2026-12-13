@@ -28,8 +28,9 @@ import (
 
 // FramedTCPListener implements interfaces.TransportListener.
 type FramedTCPListener struct {
-	Listener net.Listener
-	Timeout  time.Duration
+	Listener           net.Listener
+	Timeout            time.Duration
+	clientCertRequired bool
 }
 
 // -----------------------------------------------------------------------------
@@ -61,6 +62,7 @@ func (l *FramedTCPListener) Accept() (interfaces.TransportConnection, error) {
 	// Wrap the raw net.Conn in our FramedTCPSocket
 	socket := NewFramedTCPSocket(conn, l.Timeout)
 	socket.IsTLS = isTLS
+	socket.ClientCertRequired = l.clientCertRequired
 	socket.VerifiedPeerNames = verifiedPeerNames
 
 	// Apply TCP Optimizations
@@ -136,7 +138,8 @@ func ListenTLS(address string, timeout time.Duration, certFile, keyFile, caFile 
 	}
 
 	return &FramedTCPListener{
-		Listener: ln,
-		Timeout:  timeout,
+		Listener:           ln,
+		Timeout:            timeout,
+		clientCertRequired: tlsConfig.ClientAuth == tls.RequireAndVerifyClientCert,
 	}, nil
 }

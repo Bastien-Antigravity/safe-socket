@@ -60,6 +60,11 @@ type TelemetryEvent struct {
 // TelemetryHookFunc is the non-blocking callback invoked when telemetry is enabled.
 type TelemetryHookFunc func(ev TelemetryEvent)
 
+type telemetryItem struct {
+	ev       TelemetryEvent
+	flushAck chan struct{}
+}
+
 const defaultTelemetryQueueSize = 8192
 
 var (
@@ -69,30 +74,36 @@ var (
 	// telemetryHook stores the registered callback without any mutex locks.
 	telemetryHook atomic.Pointer[TelemetryHookFunc]
 
-	// telemetryQueue buffers events for non-blocking asynchronous dispatch.
-	telemetryQueue = make(chan TelemetryEvent, defaultTelemetryQueueSize)
+	// telemetryQueue buffers events and flush barriers for non-blocking asynchronous dispatch.
+	telemetryQueue = make(chan telemetryItem, defaultTelemetryQueueSize)
 
 	// droppedEvents atomically tracks dropped telemetry events when the queue is saturated.
 	droppedEvents atomic.Uint64
 
-	// workerOnce ensures the background worker starts exactly once.
-	workerOnce sync.Once
-)
+	// processedEvents atomically tracks telemetry events completed by the registered hook.
+	processedEvents atomic.Uint64
 
-func init() {
-	ensureTelemetryWorker()
-}
+	// workerOnce and workerStarted lazily start the background worker on first telemetry use.
+	workerOnce    sync.Once
+	workerStarted atomic.Bool
+)
 
 func ensureTelemetryWorker() {
 	workerOnce.Do(func() {
+		workerStarted.Store(true)
 		go telemetryWorker()
 	})
 }
 
 func telemetryWorker() {
-	for ev := range telemetryQueue {
+	for item := range telemetryQueue {
+		if item.flushAck != nil {
+			close(item.flushAck)
+			continue
+		}
 		if fnPtr := telemetryHook.Load(); fnPtr != nil && *fnPtr != nil {
-			safeInvokeHook(*fnPtr, ev)
+			safeInvokeHook(*fnPtr, item.ev)
+			processedEvents.Add(1)
 		}
 	}
 }
@@ -108,6 +119,9 @@ func safeInvokeHook(fn TelemetryHookFunc, ev TelemetryEvent) {
 
 // SetTelemetryEnabled atomically enables or disables real-time connection tracking.
 func SetTelemetryEnabled(enabled bool) {
+	if enabled {
+		ensureTelemetryWorker()
+	}
 	telemetryEnabled.Store(enabled)
 }
 
@@ -117,18 +131,24 @@ func IsTelemetryEnabled() bool {
 }
 
 // SetTelemetryHook atomically registers or clears the telemetry callback hook.
+// Callbacks execute serially on the background telemetry worker; slow callbacks
+// exert queue backpressure and cause oldest/incoming telemetry drops without blocking I/O.
 func SetTelemetryHook(fn TelemetryHookFunc) {
 	if fn == nil {
 		telemetryHook.Store(nil)
-		// Drain any unconsumed events in the queue when clearing hook
+		// Drain unconsumed events when clearing hook while acknowledging any waiting flush barriers
 		for len(telemetryQueue) > 0 {
 			select {
-			case <-telemetryQueue:
+			case item := <-telemetryQueue:
+				if item.flushAck != nil {
+					close(item.flushAck)
+				}
 			default:
 			}
 		}
 		return
 	}
+	ensureTelemetryWorker()
 	telemetryHook.Store(&fn)
 }
 
@@ -138,29 +158,49 @@ func emitTelemetryEvent(ev TelemetryEvent) {
 		return
 	}
 	select {
-	case telemetryQueue <- ev:
+	case telemetryQueue <- telemetryItem{ev: ev}:
 	default:
 		droppedEvents.Add(1)
 	}
 }
 
-// FlushTelemetry waits for all currently queued telemetry events to be dispatched,
-// or until the timeout expires. Returns true if the queue was drained within timeout.
+// FlushTelemetry enqueues a synchronization barrier on the telemetry worker and waits
+// until all events queued prior to the call have finished callback execution, or until
+// timeout expires. Returns true if the barrier was acknowledged within timeout.
 func FlushTelemetry(timeout time.Duration) bool {
-	deadline := time.Now().Add(timeout)
-	for len(telemetryQueue) > 0 {
-		if time.Now().After(deadline) {
-			return false
-		}
-		time.Sleep(1 * time.Millisecond)
+	if !workerStarted.Load() || telemetryHook.Load() == nil {
+		return true
 	}
-	time.Sleep(5 * time.Millisecond)
-	return true
+	if timeout <= 0 {
+		timeout = 50 * time.Millisecond
+	}
+
+	ack := make(chan struct{})
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case telemetryQueue <- telemetryItem{flushAck: ack}:
+	case <-timer.C:
+		return false
+	}
+
+	select {
+	case <-ack:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 // DroppedTelemetryEvents returns the total count of telemetry events dropped due to queue saturation.
 func DroppedTelemetryEvents() uint64 {
 	return droppedEvents.Load()
+}
+
+// ProcessedTelemetryEvents returns the total count of telemetry events processed by the hook callback.
+func ProcessedTelemetryEvents() uint64 {
+	return processedEvents.Load()
 }
 
 // -----------------------------------------------------------------------------
@@ -329,6 +369,24 @@ func (tc *TelemetryConnection) Read(p []byte) (int, error) {
 // ReadMessage reads a complete frame from the underlying transport and atomically records inbound metrics if enabled.
 func (tc *TelemetryConnection) ReadMessage() ([]byte, error) {
 	msg, err := tc.TransportConnection.ReadMessage()
+	tc.recordReadMessage(msg, err)
+	return msg, err
+}
+
+// ReadMessageBounded reads a complete frame bounded by maxBytes where supported and records inbound metrics.
+func (tc *TelemetryConnection) ReadMessageBounded(maxBytes int) ([]byte, error) {
+	var msg []byte
+	var err error
+	if bounded, ok := tc.TransportConnection.(interfaces.BoundedMessageReader); ok {
+		msg, err = bounded.ReadMessageBounded(maxBytes)
+	} else {
+		msg, err = tc.TransportConnection.ReadMessage()
+	}
+	tc.recordReadMessage(msg, err)
+	return msg, err
+}
+
+func (tc *TelemetryConnection) recordReadMessage(msg []byte, err error) {
 	if telemetryEnabled.Load() {
 		n := len(msg)
 		if n > 0 {
@@ -350,7 +408,6 @@ func (tc *TelemetryConnection) ReadMessage() ([]byte, error) {
 			Timestamp:   time.Now(),
 		})
 	}
-	return msg, err
 }
 
 // Close closes the underlying transport and atomically emits a disconnect event once if enabled.

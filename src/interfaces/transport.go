@@ -51,3 +51,12 @@ type TransportListener interface {
 	Close() error
 	Addr() net.Addr
 }
+
+// -----------------------------------------------------------------------------
+
+// BoundedMessageReader is an optional interface implemented by framed transports
+// that can validate incoming frame length against maxBytes before allocating or
+// consuming the header from the stream.
+type BoundedMessageReader interface {
+	ReadMessageBounded(maxBytes int) ([]byte, error)
+}

@@ -105,11 +105,18 @@ if err != nil {
 | `"shm"` | SHM | None | File Path | Framed Memory-Mapped Ring Buffer IPC. |
 | `"shm-hello"` | SHM | Hello | File Path | SHM + Cap'n Proto Identity Handshake (`shm-hello:<identity>`). |
 
-### 🔒 Intelligent Auto-Encryption (`auto-hello`)
+### 🔒 Intelligent Auto-Encryption (`auto-hello`) & TLS Mode Policy
 
-When using profile `"auto-hello"` (or shorthand `"auto"`), `safe-socket` removes the need to manually choose between `tcp-hello` and `tls-hello`:
-- **Same Machine / Local Network Interface**: Detects loopback (`127.0.0.0/8`, `::1`, `localhost`), hostnames, and any active host network interface IP (via `net.InterfaceAddrs()` cached in `MachineDetector`). Uses high-performance unencrypted framed TCP with zero TLS CPU overhead.
-- **Remote Machine**: Automatically engages TLS encryption with certificate/CA verification for cross-machine communication (LAN, WAN, or Cloud).
+When using profile `"auto-hello"` (or shorthand `"auto"`), `safe-socket` enforces a fail-closed local-vs-remote TLS policy:
+
+| `TLSMode` | Same-Machine / Local Peer | Remote Peer |
+| :--- | :--- | :--- |
+| `"auto"` (default) | Plaintext permitted (`tcp-hello`), or mTLS if presented | TLS mandatory (fails closed with `ErrTLSCredentialsRequired` if unprovisioned) |
+| `"remote_only"` | Plaintext permitted | TLS mandatory (server fails fast on startup if certs missing) |
+| `"strict"` / `"required"` | TLS mandatory | TLS mandatory |
+| `"disabled"` | Plaintext permitted | Plaintext permitted |
+
+Unknown `TLSMode` values are rejected immediately with `ErrInvalidTLSMode`. When mTLS client verification is enabled, `HelloMsg.FromName` is cryptographically bound to the verified leaf X.509 CN / SPIFFE URI SAN; use `safesocket.GetPeerVerification(conn)` to distinguish `PeerAuthClaimed` from `PeerAuthServiceAuthenticated`, or set `SocketConfig.RequireVerifiedIdentity: true` to reject unauthenticated peers.
 
 ### 📡 Dynamic Service Discovery Address Advertising
 
@@ -147,15 +154,16 @@ To maximize performance, heartbeats are **automatically disabled** if the `IdleT
 -   **Local**: < 150ms
 -   **SHM**: < 50ms
 
-When heartbeats are disabled due to these thresholds, a warning is printed to `stdout` to notify that the connection will close if genuine data is not transmitted within the window.
+On clients, automatic heartbeats (`HeartbeatInterval == 0`) are silently disabled when `IdleTimeout` is below the threshold. On servers, outbound heartbeats are disabled by default; if an explicit `HeartbeatInterval > 0` is configured below the threshold, an `Info` notice is logged to the injected `interfaces.Logger` (and if an explicit `HeartbeatInterval` violates the `2.5x` safety ratio against `IdleTimeout`, `Logger.Warning` logs the clamped interval).
 
 > [!TIP]
 > Use `safesocket.CreateWithConfig` to override these defaults if your environment requires more latency headroom.
 
 ### Protocol Details
 
--   **Hello Handshake (TCP/TLS/SHM)**: Upon connection, the client sends a `HelloMsg` (Name, Host, IP, **Dynamic Addresses**). The library automatically resolves local and remote addresses to provide full network observability. The server verifies this before allowing data exchange.
--   **Stateless Envelope (UDP)**: Since UDP is connectionless, there is no "session". When using `udp-hello`, the library automatically wraps **every** packet in a lightweight `PacketEnvelope` (Sender Name + Payload). The server transparently unwraps this, so implementation code just sees the payload and knows the sender is verified.
+-   **Hello Handshake (TCP/TLS/SHM)**: Upon connection, the client sends a `HelloMsg` (Name, Host, IP, **Dynamic Addresses**). Under mTLS, the server cryptographically binds `HelloMsg.FromName` against the verified leaf certificate CN / SPIFFE URI SAN.
+-   **Stateless Envelope (UDP)**: Since UDP is connectionless, there is no "session". When using `udp-hello`, the library automatically wraps **every** packet in a lightweight `PacketEnvelope` (Sender Name + Payload). Note that `udp-hello` conveys an **unauthenticated claimed identity** (`PeerAuthClaimed`, not cryptographic mTLS proof).
+-   **Concurrency & Framing Contract**: `FramedTCPSocket` and `ShmTransport` serialize concurrent `Read`/`ReadMessage` calls independently from `Write` calls (full-duplex I/O); `Close()` safely interrupts blocked I/O. Partial-header timeouts preserve buffered bytes; incomplete frame bodies fail closed immediately. `SocketClient.Open()`/`Close()` enforce an atomic lifecycle state machine with context-canceled dialing; `SocketServer.Close()` drains active connections up to `SocketConfig.ShutdownTimeout` (default `5s`).
 
 ## Advanced Usage
 
@@ -188,43 +196,52 @@ func runServer() {
 }
 ```
 
-### Accessing Peer Identity
+### Accessing Peer Identity & Verification
 
-You can access the metadata exchanged during the Hello Handshake (e.g., Peer Name, Hostname, IP) by using the unified `safesocket.GetIdentity` helper. This works for both session-based (TCP/TLS/SHM) and stateless (UDP) connections without needing to import internal packages.
+You can access the metadata exchanged during the Hello Handshake (e.g., Peer Name, Hostname, IP) via `safesocket.GetIdentity`, and inspect whether that identity is merely claimed or cryptographically verified via mTLS using `safesocket.GetPeerVerification`:
 
 ```go
 conn, _ := server.Accept()
 
-// GetIdentity automatically handles all wrapper types
-identity := safesocket.GetIdentity(conn)
-if identity != nil {
-    fmt.Printf("Connected Peer: %s (IP: %s)\n", identity.FromName(), identity.FromPublicIP())
+// GetIdentity traverses Telemetry, Heartbeat, Handshake, and Envelope wrappers
+if identity := safesocket.GetIdentity(conn); identity != nil {
+    name, _ := identity.FromName()
+    pubIP, _ := identity.FromPublicIP()
+    fmt.Printf("Connected Peer: %s (IP: %s)\n", name, pubIP)
+}
+
+// GetPeerVerification distinguishes PeerAuthClaimed vs PeerAuthServiceAuthenticated (mTLS)
+if verif, ok := safesocket.GetPeerVerification(conn); ok && verif.IsAuthenticated() {
+    fmt.Printf("Verified mTLS service: %s (%v)\n", verif.ClaimedName, verif.VerifiedNames)
 }
 ```
 
 > [!NOTE]
-> For UDP (`udp-hello`), the identity is only available **after** the first packet has been successfully read, as it is extracted from the packet envelope.
+> For UDP (`udp-hello`), the identity is only available **after** the first packet has been successfully read, and `GetPeerVerification` always reports `PeerAuthClaimed` (`IsTLS: false`).
 
 ### 📡 Lock-Free Real-Time Telemetry Wrapper (WireTap)
 
 `safe-socket` includes a built-in, zero-mutex telemetry wrapper (`src/facade/telemetry_wrapper.go`) used by `microservice-toolbox` WireTap to track live inter-service TCP/TLS/UDP/SHM connections and segregated logical channels in real time:
 
 ```go
-// Enable or disable the atomic telemetry wrapper at runtime (zero mutexes)
+// Enable or disable the atomic telemetry wrapper at runtime (lazy background worker, zero hot-path mutexes)
 safesocket.SetTelemetryEnabled(true)
 
-// Register a callback hook for CONNECT, ACCEPT, SEND, RECV, and CLOSE events
+// Register a callback hook for connect, accept, read, write, and disconnect events
 safesocket.SetTelemetryHook(func(ev safesocket.TelemetryEvent) {
-    // ev.EventType, ev.Profile, ev.LocalService, ev.PeerService, ev.RemoteAddr, ev.Channel, ev.PayloadBytes
+    // Fields: EventType, Role, Transport, ProfileName, PeerName, LocalAddr, RemoteAddr, Channel, Bytes, HasError, Timestamp
 })
+
+// Wait deterministically for all prior queued callbacks to complete (barrier-synchronized)
+safesocket.FlushTelemetry(500 * time.Millisecond)
 ```
 
-When disabled (`safesocket.SetTelemetryEnabled(false)`), the wrapper short-circuits with a single `atomic.Bool` load and zero heap allocations.
+When disabled (`safesocket.SetTelemetryEnabled(false)`), `WrapConnectionWithTelemetry` returns the underlying connection directly with a single `atomic.Bool` load and zero heap allocations.
 
 
 ## Polyglot SDK Bindings
 
-The core Go engine is exposed via a CGO shared library (`libsafesocket`), providing high-level, object-oriented wrappers for other languages. The bindings are maintained in the [safesock/](safesock) folder.
+The core Go engine is exposed via a validated CGO shared library (`libsafesocket`, `SAFE_SOCKET_ABI_VERSION = 1`), providing idiomatic wrappers in [safesock/](safesock) for client/server creation (`SafeSocket_Create` / `SafeSocket_CreateExtended`), framed `send`/`receive` (with header-bounded reads and optional `SafeSocket_ReceiveAlloc`/`SafeSocket_FreeBuffer`), and deadline/idle-timeout control. Go-only `SocketConfig` extensions (`Reliable`, programmatic cert file overrides, `RequireVerifiedIdentity`, `GetIdentity`/`GetPeerVerification`, and WireTap hooks) are consumed natively in Go (while TLS credentials can still be auto-discovered by `libsafesocket` via `BASTIEN_TLS_*` or `/etc/bastien/tls`).
 
 ### 🐍 Python SDK ([safesock/python](safesock/python))
 
@@ -284,12 +301,13 @@ If handle <> -1 Then
 End If
 ```
 
-### Rebuilding the CGO Bridge
+### Rebuilding & Verifying the CGO Bridge
 
-If the Go source code or API changes, you must rebuild the shared library:
+If the Go source code or C ABI changes, rebuild the shared library and run the ABI verification target:
 
 ```bash
 make build-lib
+make verify-abi
 ```
 
-This generates `libsafesocket.so`, `libsafesocket.dylib`, or `libsafesocket.dll` under `safesock/libsafesocket/`.
+This generates `libsafesocket.so`, `libsafesocket.dylib`, or `libsafesocket.dll` plus `libsafesocket.h` under `safesock/libsafesocket/` and compiles the C++ and Rust bindings against the exported symbols.

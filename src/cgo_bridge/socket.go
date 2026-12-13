@@ -18,11 +18,25 @@ package cgo_bridge
 import (
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/Bastien-Antigravity/safe-socket"
 	"github.com/Bastien-Antigravity/safe-socket/src/interfaces"
+	"github.com/Bastien-Antigravity/safe-socket/src/transports"
 )
+
+const maxTimeoutSeconds = 86400.0 * 365.0 * 10.0
+
+func validateTimeoutSeconds(seconds float64) error {
+	if math.IsNaN(seconds) || math.IsInf(seconds, 0) {
+		return errors.New("invalid timeout: NaN or Inf")
+	}
+	if seconds < -1 || seconds > maxTimeoutSeconds {
+		return fmt.Errorf("invalid timeout seconds: %v", seconds)
+	}
+	return nil
+}
 
 func Create(profileName, address, publicIP, socketType string, autoConnect bool) (int32, error) {
 	sock, err := safesocket.Create(profileName, address, publicIP, socketType, autoConnect)
@@ -33,6 +47,9 @@ func Create(profileName, address, publicIP, socketType string, autoConnect bool)
 }
 
 func CreateWithConfig(profileName, address, publicIP string, handshakeTimeoutMs, deadlineMs, heartbeatIntervalMs int, socketType string, autoConnect bool) (int32, error) {
+	if handshakeTimeoutMs < 0 {
+		return -1, errors.New("invalid negative handshakeTimeoutMs")
+	}
 	config := safesocket.SocketConfig{
 		PublicIP:          publicIP,
 		HandshakeTimeout:  time.Duration(handshakeTimeoutMs) * time.Millisecond,
@@ -106,9 +123,19 @@ func Send(handle int32, data []byte) (int32, error) {
 }
 
 func Receive(handle int32, maxLength int) ([]byte, error) {
+	if maxLength < 0 || maxLength > transports.MaxPayloadSize {
+		return nil, fmt.Errorf("invalid receive buffer length: %d", maxLength)
+	}
+
 	val, ok := Get(handle)
 	if !ok {
 		return nil, errors.New("invalid handle")
+	}
+
+	if maxLength > 0 {
+		if bounded, ok := val.(interfaces.BoundedMessageReader); ok {
+			return bounded.ReadMessageBounded(maxLength)
+		}
 	}
 
 	if sock, ok := val.(interfaces.Socket); ok {
@@ -134,6 +161,10 @@ func Receive(handle int32, maxLength int) ([]byte, error) {
 	}
 
 	return nil, errors.New("invalid handle type for Receive")
+}
+
+func ReceiveAlloc(handle int32) ([]byte, error) {
+	return Receive(handle, transports.MaxPayloadSize)
 }
 
 func Listen(handle int32) error {
@@ -170,6 +201,9 @@ func Accept(handle int32) (int32, error) {
 }
 
 func SetIdleTimeout(handle int32, seconds float64) error {
+	if err := validateTimeoutSeconds(seconds); err != nil {
+		return err
+	}
 	val, ok := Get(handle)
 	if !ok {
 		return errors.New("invalid handle")
@@ -189,6 +223,9 @@ func SetIdleTimeout(handle int32, seconds float64) error {
 }
 
 func SetDeadline(handle int32, seconds float64) error {
+	if err := validateTimeoutSeconds(seconds); err != nil {
+		return err
+	}
 	val, ok := Get(handle)
 	if !ok {
 		return errors.New("invalid handle")

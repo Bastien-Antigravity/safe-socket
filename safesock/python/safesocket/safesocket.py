@@ -84,6 +84,8 @@ class SafeSocket:
     # -----------------------------------------------------------------------------------------------
 
     def receive(self, max_length: int = 65535) -> bytes:
+        if max_length < 0:
+            raise SafeSocketError("SafeSocket (Python): Receive failed - invalid negative max_length")
         buffer = (ctypesCUbyte * max_length)()
         n = lib.SafeSocket_Receive(self.handle, buffer, max_length)
         if n == -1:

@@ -4,10 +4,10 @@ The Rust SDK provides a memory-safe wrapper around the `libsafesocket` C interfa
 
 ## Design Patterns
 
-- **RAII Lifecycle**: The `SafeSocket` struct implements the `Drop` trait. When the socket goes out of scope, it automatically calls `SafeSocket_Close` in the Go bridge.
-- **Dynamic Loading**: Uses the `libloading` crate to load the shared library at runtime. This avoids complex linker configurations and allows for flexible library path resolution.
-- **Safe I/O**: Byte slices (`&[u8]`) are converted to raw pointers only at the FFI boundary, maintaining Rust's safety guarantees throughout the application logic.
+- **RAII Lifecycle**: Both `SafeSocket` and `SafeSocketConnection` implement `Drop`, calling `SafeSocket_Close` when the handle goes out of scope.
+- **Dynamic Loading & Override**: Uses `libloading` to resolve symbols dynamically at runtime, prioritizing the `LIBSAFESOCKET_PATH` environment variable when set over the caller-supplied `lib_path`.
+- **Safe FFI Boundaries**: Byte slices (`&[u8]`) pass `std::ptr::null()` when empty, negative `max_length` values fail fast before `vec!` allocation (preventing `i32 -> usize` wrap panics), and Go-side `validateCBuffer` validates pointers, lengths, and `NaN`/`Inf` timeouts.
 
 ## Memory Management
 
-- **Leaked Library Handle**: The `Library` object is leaked (`Box::leak`) upon the first initialization. This is a deliberate choice because the Go runtime cannot be safely unloaded via `dlclose` once initialized; attempting to do so can cause deadlocks or segmentation faults.
+- **Cached Leaked Library Handle**: `get_or_load_library` caches one leaked `&'static Library` per resolved path inside an `OnceLock<Mutex<HashMap<String, &'static Library>>>` so repeated socket creations never leak duplicate descriptors while avoiding unsafe `dlclose` of the Go runtime.

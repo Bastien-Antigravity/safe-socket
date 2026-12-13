@@ -1,44 +1,48 @@
 # SafeSocket Polyglot SDK
 
-This directory contains the official language wrappers for the `safe-socket` CGO bridge. These wrappers provide a native, object-oriented interface for non-Go languages while maintaining 100% architectural parity with the Go core.
+This directory contains the language wrappers over the `libsafesocket` CGO shared library (`SAFE_SOCKET_ABI_VERSION = 1`). The wrappers expose client/server lifecycle, framed `send`/`receive` (header-bounded reads plus optional allocated receive in the C ABI), and deadline/idle-timeout control across Python, Rust, C++, and VBA. Go-only `SocketConfig` fields (`Reliable` RUDP, programmatic TLS cert overrides, `RequireVerifiedIdentity`, `GetIdentity`/`GetPeerVerification`, and WireTap telemetry hooks) remain native to the Go package (while `libsafesocket` still auto-discovers TLS files from `BASTIEN_TLS_*` / `/etc/bastien/tls`).
 
 ## Directory Structure
 
-- **[cpp/](./cpp)**: Header-only C++14+ wrapper in `SafeSocket.hpp`.
-- **[python/](./python)**: Type-safe Python wrapper following ecosystem standards.
-- **[rust/](./rust)**: Safe Rust wrapper using `libloading` for dynamic link access.
-- **[vba/](./vba)**: VBA module for high-performance network access in Office.
-- **[libsafesocket/](./libsafesocket)**: Compiled shared library binaries and C header.
+- **[cpp/](./cpp)**: Header-only C++14+ RAII wrapper in `SafeSocket.hpp` (examples built with `-std=c++20`).
+- **[python/](./python)**: `ctypes` Python wrapper following ecosystem coding standards.
+- **[rust/](./rust)**: RAII Rust wrapper using `libloading` for dynamic symbol lookup.
+- **[vba/](./vba)**: 64-bit `PtrSafe` VBA module for Microsoft Office.
+- **[libsafesocket/](./libsafesocket)**: Generated shared library and canonical C header (`libsafesocket.h`).
 
-## Core API Design
+## Canonical C ABI v1 Exports (`cmd/libsafesocket`)
 
-All wrappers provide a unified high-level interface through the `SafeSocket` (manager) and `SafeSocketConnection` (active stream) classes.
-
-| Method | Description |
+| C Symbol | Purpose |
 | :--- | :--- |
-| `Create(profile, address, ...)` | Factory for standard socket creation. |
-| `CreateExtended(profile, address, config, ...)` | Factory for advanced configuration (timeouts). |
-| `Open()` | Actively connects the socket. |
-| `Send(data)` | Transmits data through the socket. |
-| `Receive(max_length)` | Retrieves data from the socket. |
-| `Listen()` | Activates the server listener. |
-| `Accept()` | Returns a new `SafeSocketConnection` for inbound clients. |
-| `SetDeadline(seconds)` | Sets an absolute I/O deadline. |
-| `SetIdleTimeout(seconds)` | Sets an activity-based deadline refresh. |
-| `Close()` | Safely shuts down the connection and releases bridge handles. |
+| `SafeSocket_GetABIVersion()` | Returns `SAFE_SOCKET_ABI_VERSION` (`1`). |
+| `SafeSocket_Create(...)` | Creates a socket handle with default hybrid timeouts. |
+| `SafeSocket_CreateExtended(...)` | Creates a socket handle with explicit `handshakeTimeoutMs`, `deadlineMs`, and `heartbeatIntervalMs`. |
+| `SafeSocket_Open(handle)` / `SafeSocket_Listen(handle)` / `SafeSocket_Accept(handle)` | Client dial, server listen, and peer accept returning a connection handle. |
+| `SafeSocket_Send(handle, data, length)` | Validated framed send (supports 0-length payloads; rejects negative/oversized lengths and nil non-empty pointers). |
+| `SafeSocket_Receive(handle, buffer, maxLength)` | Header-bounded framed receive (`ReadMessageBounded`) into caller buffer without consuming oversized frames. |
+| `SafeSocket_ReceiveAlloc(handle, outBuffer)` / `SafeSocket_FreeBuffer(ptr)` | Allocates an exact-size C receive buffer for variable-length frames and frees it via `SafeSocket_FreeBuffer`. |
+| `SafeSocket_SetDeadline(handle, seconds)` / `SafeSocket_SetIdleTimeout(handle, seconds)` | Configures absolute or activity-refreshed deadlines (rejects `NaN`, `Inf`, and out-of-range durations). |
+| `SafeSocket_Close(handle)` | Closes the socket/connection and removes the handle from `cgo_bridge.Registry`. |
+| `SafeSocket_GetSocketError()` / `SafeSocket_FreeString(ptr)` | Retrieves/frees the calling thread's `_Thread_local` error message. |
 
-## Build Instructions
+High-level wrappers (`python/`, `rust/`, `cpp/`) map these symbols to `SafeSocket` and `SafeSocketConnection` (`create` / `create_with_config` in Python and C++; `SafeSocket::new(..., Option<SocketConfig>, ...)` in Rust).
 
-Before using any of these SDKs, you must build the shared library:
+## Build & Verify Instructions
+
+Before using any of these SDKs, build and verify the shared library from the `safe-socket` root:
 
 ```bash
 cd ..
 make build-lib
+make verify-abi
 ```
 
-This generates the necessary binaries in `safesock/libsafesocket/libsafesocket.so` (or `.dylib`, `.dll`).
+This generates `safesock/libsafesocket/libsafesocket.{so,dylib,dll}` and `libsafesocket.h`, verifies `SAFE_SOCKET_ABI_VERSION 1` and exported symbols, and compiles the C++ and Rust targets.
 
 ## Testing
 
-Each language has its own example or test suite.
-Refer to the `TESTING.md` in each subfolder for detailed instructions.
+Each language has its own test suite or example targets. Refer to `TESTING.md` in each subfolder, or run the cross-language suite from `safe-socket/` root:
+
+```bash
+python3 tests/polyglot/matrix_test.py
+```

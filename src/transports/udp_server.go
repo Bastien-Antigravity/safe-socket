@@ -20,21 +20,28 @@ package transports
 import (
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Bastien-Antigravity/safe-socket/src/interfaces"
 )
 
-// UdpListener implements interfaces.TransportListener for UDP with per-peer session demultiplexing.
+const maxUDPSessions = 4096
+
+// UdpListener implements interfaces.TransportListener for UDP with bounded per-peer
+// session demultiplexing, idle session expiration, and deterministic shutdown.
 type UdpListener struct {
-	Conn       *net.UDPConn
-	Timeout    time.Duration
-	sessionsMu sync.Mutex
-	sessions   map[string]*UdpSocket
-	acceptChan chan *UdpSocket
-	errChan    chan error
-	closed     chan struct{}
-	closeOnce  sync.Once
+	Conn            *net.UDPConn
+	Timeout         time.Duration
+	sessionsMu      sync.Mutex
+	sessions        map[string]*UdpSocket
+	acceptChan      chan *UdpSocket
+	errChan         chan error
+	closed          chan struct{}
+	demuxDone       chan struct{}
+	reaperDone      chan struct{}
+	droppedSessions atomic.Uint64
+	closeOnce       sync.Once
 }
 
 // -----------------------------------------------------------------------------
@@ -61,12 +68,24 @@ func ListenUDP(address string, timeout time.Duration) (interfaces.TransportListe
 		acceptChan: make(chan *UdpSocket, 128),
 		errChan:    make(chan error, 1),
 		closed:     make(chan struct{}),
+		demuxDone:  make(chan struct{}),
+		reaperDone: make(chan struct{}),
 	}
 	go l.demuxLoop()
+	go l.reapLoop()
 	return l, nil
 }
 
+// -----------------------------------------------------------------------------
+
+// DroppedSessions returns the number of new UDP sessions rejected due to capacity or full accept queue.
+func (l *UdpListener) DroppedSessions() uint64 {
+	return l.droppedSessions.Load()
+}
+
 func (l *UdpListener) demuxLoop() {
+	defer close(l.demuxDone)
+
 	buf := make([]byte, udpMaxDatagramSize)
 	for {
 		n, remoteAddr, err := l.Conn.ReadFromUDP(buf)
@@ -95,6 +114,12 @@ func (l *UdpListener) demuxLoop() {
 			continue
 		}
 
+		if len(l.sessions) >= maxUDPSessions {
+			l.sessionsMu.Unlock()
+			l.droppedSessions.Add(1)
+			continue
+		}
+
 		var session *UdpSocket
 		session = NewTransientUdpSocket(l.Conn, remoteAddr, pkt, l.Timeout, func() {
 			l.sessionsMu.Lock()
@@ -106,11 +131,64 @@ func (l *UdpListener) demuxLoop() {
 		l.sessions[key] = session
 		l.sessionsMu.Unlock()
 
+		// Non-blocking enqueue so unaccepted new peers never stall active session demuxing
 		select {
 		case l.acceptChan <- session:
 		case <-l.closed:
 			_ = session.Close()
 			return
+		default:
+			l.droppedSessions.Add(1)
+			_ = session.Close()
+		}
+	}
+}
+
+func (l *UdpListener) reapLoop() {
+	defer close(l.reaperDone)
+
+	scanInterval := l.Timeout
+	if scanInterval <= 0 {
+		scanInterval = 2 * time.Second
+	} else if scanInterval < 200*time.Millisecond {
+		scanInterval = 200 * time.Millisecond
+	} else if scanInterval > 5*time.Second {
+		scanInterval = 5 * time.Second
+	}
+
+	expireAfter := 2 * l.Timeout
+	if l.Timeout <= 0 {
+		expireAfter = 5 * time.Minute
+	} else if expireAfter < 500*time.Millisecond {
+		expireAfter = 500 * time.Millisecond
+	}
+
+	ticker := time.NewTicker(scanInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-l.closed:
+			return
+		case now := <-ticker.C:
+			cutoff := now.Add(-expireAfter).UnixNano()
+			var expired []*UdpSocket
+
+			l.sessionsMu.Lock()
+			for _, sess := range l.sessions {
+				// Respect explicit infinite-wait (SetIdleTimeout(0)) sessions
+				if sess.readDeadlineNs.Load() == 0 {
+					continue
+				}
+				if last := sess.lastActivityNs.Load(); last > 0 && last < cutoff {
+					expired = append(expired, sess)
+				}
+			}
+			l.sessionsMu.Unlock()
+
+			for _, sess := range expired {
+				_ = sess.Close()
+			}
 		}
 	}
 }
@@ -137,6 +215,18 @@ func (l *UdpListener) Close() error {
 		close(l.closed)
 		if l.Conn != nil {
 			err = l.Conn.Close()
+		}
+		<-l.demuxDone
+		<-l.reaperDone
+
+		l.sessionsMu.Lock()
+		remaining := make([]*UdpSocket, 0, len(l.sessions))
+		for _, sess := range l.sessions {
+			remaining = append(remaining, sess)
+		}
+		l.sessionsMu.Unlock()
+		for _, sess := range remaining {
+			_ = sess.Close()
 		}
 	})
 	return err

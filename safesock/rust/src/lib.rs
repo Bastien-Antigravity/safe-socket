@@ -131,7 +131,8 @@ impl SafeSocket {
     pub fn send(&self, data: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
         unsafe {
             let func: Symbol<unsafe extern "C" fn(i32, *const c_uchar, c_int) -> i32> = self.lib.get(b"SafeSocket_Send")?;
-            if func(self.handle, data.as_ptr() as *const c_uchar, data.len() as c_int) == -1 {
+            let ptr = if data.is_empty() { std::ptr::null() } else { data.as_ptr() as *const c_uchar };
+            if func(self.handle, ptr, data.len() as c_int) == -1 {
                 return Err(self.get_last_error().into());
             }
         }
@@ -139,10 +140,14 @@ impl SafeSocket {
     }
 
     pub fn receive(&self, max_length: i32) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        if max_length < 0 {
+            return Err("invalid negative max_length".into());
+        }
         unsafe {
             let func: Symbol<unsafe extern "C" fn(i32, *mut c_uchar, c_int) -> i32> = self.lib.get(b"SafeSocket_Receive")?;
             let mut buffer = vec![0u8; max_length as usize];
-            let n = func(self.handle, buffer.as_mut_ptr() as *mut c_uchar, max_length);
+            let ptr = if buffer.is_empty() { std::ptr::null_mut() } else { buffer.as_mut_ptr() as *mut c_uchar };
+            let n = func(self.handle, ptr, max_length);
             if n == -1 {
                 return Err(self.get_last_error().into());
             }
@@ -211,7 +216,8 @@ impl SafeSocketConnection {
     pub fn send(&self, data: &[u8]) -> Result<i32, Box<dyn std::error::Error>> {
         unsafe {
             let func: Symbol<unsafe extern "C" fn(i32, *const c_uchar, c_int) -> i32> = self.lib.get(b"SafeSocket_Send")?;
-            let n = func(self.handle, data.as_ptr() as *const c_uchar, data.len() as c_int);
+            let ptr = if data.is_empty() { std::ptr::null() } else { data.as_ptr() as *const c_uchar };
+            let n = func(self.handle, ptr, data.len() as c_int);
             if n == -1 {
                 return Err(self.get_last_error().into());
             }
@@ -220,10 +226,14 @@ impl SafeSocketConnection {
     }
 
     pub fn receive(&self, max_length: i32) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        if max_length < 0 {
+            return Err("invalid negative max_length".into());
+        }
         unsafe {
             let func: Symbol<unsafe extern "C" fn(i32, *mut c_uchar, c_int) -> i32> = self.lib.get(b"SafeSocket_Receive")?;
             let mut buffer = vec![0u8; max_length as usize];
-            let n = func(self.handle, buffer.as_mut_ptr() as *mut c_uchar, max_length);
+            let ptr = if buffer.is_empty() { std::ptr::null_mut() } else { buffer.as_mut_ptr() as *mut c_uchar };
+            let n = func(self.handle, ptr, max_length);
             if n == -1 {
                 return Err(self.get_last_error().into());
             }
@@ -277,5 +287,65 @@ impl SafeSocketConnection {
 impl Drop for SafeSocketConnection {
     fn drop(&mut self) {
         let _ = self.close();
+    }
+}
+
+//-----------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::path::PathBuf;
+    use std::thread;
+
+    fn default_lib_path() -> String {
+        let ext = if cfg!(target_os = "macos") {
+            "dylib"
+        } else if cfg!(target_os = "windows") {
+            "dll"
+        } else {
+            "so"
+        };
+        let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        p.pop();
+        p.push("libsafesocket");
+        p.push(format!("libsafesocket.{ext}"));
+        p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn test_abi_echo_negative_length_and_empty_send() {
+        let lib_path = default_lib_path();
+        let probe = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = probe.local_addr().expect("local addr").to_string();
+        drop(probe);
+
+        let srv = SafeSocket::new("tcp-hello:rs-srv", &addr, None, "server", true, &lib_path)
+            .expect("create server");
+
+        let addr_clone = addr.clone();
+        let lib_clone = lib_path.clone();
+        let client_handle = thread::spawn(move || {
+            let cli = SafeSocket::new("tcp-hello:rs-cli", &addr_clone, None, "client", true, &lib_clone)
+                .expect("create client");
+            // Negative receive capacity must fail cleanly without usize wrap panic
+            assert!(cli.receive(-1).is_err());
+            // Invalid NaN timeout must fail cleanly
+            assert!(cli.set_idle_timeout(f64::NAN).is_err());
+            // Empty payload (heartbeat frame) must not segfault
+            cli.send(&[]).expect("empty send");
+            cli.send(b"rust-abi-payload").expect("send payload");
+            let reply = cli.receive(1024).expect("receive reply");
+            assert_eq!(reply, b"rust-abi-ack");
+        });
+
+        let conn = srv.accept().expect("accept client");
+        assert!(conn.receive(-5).is_err());
+        let received = conn.receive(1024).expect("server receive");
+        assert_eq!(received, b"rust-abi-payload");
+        conn.send(b"rust-abi-ack").expect("server send");
+
+        client_handle.join().expect("client thread");
     }
 }

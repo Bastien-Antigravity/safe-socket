@@ -25,14 +25,17 @@ import (
 var emptyHeartbeatFrame = []byte{}
 
 // HeartbeatConnection wraps a transport and periodically sends 0-length heartbeats.
+// Close() and SetIdleTimeout() deterministically await ticker goroutine exit.
 type HeartbeatConnection struct {
 	interfaces.TransportConnection
 	stopHeartbeat chan struct{}
-	closeOnce     sync.Once
+	doneHeartbeat chan struct{}
 	mu            sync.Mutex
 	writeMu       sync.Mutex
 	interval      time.Duration
+	minThreshold  time.Duration
 	disabled      bool
+	closed        bool
 }
 
 // -----------------------------------------------------------------------------
@@ -45,14 +48,24 @@ func NewHeartbeatConnection(conn interfaces.TransportConnection, interval time.D
 	}
 	if interval > 0 {
 		h.stopHeartbeat = make(chan struct{})
-		go h.start(interval, h.stopHeartbeat)
+		h.doneHeartbeat = make(chan struct{})
+		go h.start(interval, h.stopHeartbeat, h.doneHeartbeat)
 	}
 	return h
 }
 
 // -----------------------------------------------------------------------------
 
-func (h *HeartbeatConnection) start(interval time.Duration, stopChan chan struct{}) {
+func (h *HeartbeatConnection) setMinThreshold(threshold time.Duration) {
+	h.mu.Lock()
+	h.minThreshold = threshold
+	h.mu.Unlock()
+}
+
+// -----------------------------------------------------------------------------
+
+func (h *HeartbeatConnection) start(interval time.Duration, stopChan chan struct{}, doneChan chan struct{}) {
+	defer close(doneChan)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -96,16 +109,33 @@ func (h *HeartbeatConnection) ReadMessage() ([]byte, error) {
 
 // -----------------------------------------------------------------------------
 
+func (h *HeartbeatConnection) ReadMessageBounded(maxBytes int) ([]byte, error) {
+	if bounded, ok := h.TransportConnection.(interfaces.BoundedMessageReader); ok {
+		return bounded.ReadMessageBounded(maxBytes)
+	}
+	return h.TransportConnection.ReadMessage()
+}
+
+// -----------------------------------------------------------------------------
+
 func (h *HeartbeatConnection) Close() error {
-	h.closeOnce.Do(func() {
-		h.mu.Lock()
-		if h.stopHeartbeat != nil {
-			close(h.stopHeartbeat)
-			h.stopHeartbeat = nil
-		}
-		h.mu.Unlock()
-	})
-	return h.TransportConnection.Close()
+	h.mu.Lock()
+	h.closed = true
+	stopCh := h.stopHeartbeat
+	doneCh := h.doneHeartbeat
+	h.stopHeartbeat = nil
+	h.doneHeartbeat = nil
+	h.mu.Unlock()
+
+	if stopCh != nil {
+		close(stopCh)
+	}
+	// Close underlying transport first so any in-flight heartbeat Write unblocks immediately.
+	err := h.TransportConnection.Close()
+	if doneCh != nil {
+		<-doneCh
+	}
+	return err
 }
 
 // -----------------------------------------------------------------------------
@@ -116,30 +146,44 @@ func (h *HeartbeatConnection) SetIdleTimeout(d time.Duration) error {
 	}
 
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	if h.closed {
+		h.mu.Unlock()
+		return h.TransportConnection.SetIdleTimeout(d)
+	}
 
 	// 1. Update Transport
 	err := h.TransportConnection.SetIdleTimeout(d)
 	if err != nil {
+		h.mu.Unlock()
 		return err
 	}
 
-	// 2. Manage Heartbeat Ticker
-	// Calculate new interval (SafeSocket standard: Deadline / 2.5)
-	newInterval := time.Duration(float64(d) / 2.5)
+	// 2. Detach existing ticker under lock and await its exit outside lock
+	oldStop := h.stopHeartbeat
+	oldDone := h.doneHeartbeat
+	h.stopHeartbeat = nil
+	h.doneHeartbeat = nil
+	minThreshold := h.minThreshold
+	h.mu.Unlock()
 
-	// Stop existing ticker
-	if h.stopHeartbeat != nil {
-		close(h.stopHeartbeat)
-		h.stopHeartbeat = nil
+	if oldStop != nil {
+		close(oldStop)
+		<-oldDone
 	}
 
-	// Start new ticker if needed
-	if newInterval > 0 {
+	// 3. Calculate new interval (SafeSocket standard: Deadline / 2.5)
+	var newInterval time.Duration
+	if d > 0 && (minThreshold <= 0 || d >= minThreshold) {
+		newInterval = time.Duration(float64(d) / 2.5)
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.closed && newInterval > 0 {
 		h.stopHeartbeat = make(chan struct{})
-		go h.start(newInterval, h.stopHeartbeat)
+		h.doneHeartbeat = make(chan struct{})
+		go h.start(newInterval, h.stopHeartbeat, h.doneHeartbeat)
 	}
-
 	h.interval = newInterval
 	return nil
 }

@@ -24,6 +24,6 @@ tags:
 
 ## 👥 Roles & Responsibilities
 - **Architect**: 
-    - Implement zero-trust security principles at the socket level.
+    - Enforce fail-closed transport security (`auto-hello` local-only plaintext degradation, mTLS CN/SPIFFE identity binding, and `0600` SHM ownership boundaries).
 - **Developer**:
-    - Reference [Architecture-Overview.md](quick-overview/Architecture-Overview.md) for security dashboard UI standards.
+    - Preserve the 4-byte Big-Endian framing wire contract, lock-free hot-path I/O, deterministic goroutine lifecycle, and `libsafesocket` C ABI v1 compatibility documented in [Architecture-Overview.md](quick-overview/Architecture-Overview.md).

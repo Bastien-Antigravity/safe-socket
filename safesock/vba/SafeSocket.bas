@@ -16,6 +16,7 @@ Option Explicit
 ' Bridge API Declarations
 ' -----------------------------------------------------------------------------------------------
 
+Public Declare PtrSafe Function SafeSocket_GetABIVersion Lib LIB_PATH () As Long
 Public Declare PtrSafe Function SafeSocket_GetSocketError Lib LIB_PATH () As LongPtr
 Public Declare PtrSafe Sub SafeSocket_FreeString Lib LIB_PATH (ByVal ptr As LongPtr)
 
@@ -39,7 +40,7 @@ Public Sub DemoSafeSocket()
     Dim handle As Long
     ' Create a client socket
     ' SafeSocket_Create(profileName, address, publicIP, socketType, autoConnect)
-    handle = SafeSocket_Create("demo", "localhost:8080", "", "client", 1)
+    handle = SafeSocket_Create("tcp-hello:vba-client", "127.0.0.1:8080", "", "client", 1)
     
     If handle = -1 Then
         Debug.Print "Failed to create socket"

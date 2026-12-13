@@ -22,6 +22,8 @@ package utils
 
 import (
 	"crypto/tls"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,6 +32,13 @@ import (
 )
 
 const defaultSystemTLSDir = "/etc/bastien/tls"
+
+var (
+	// ErrTLSCredentialsRequired is returned when a non-local connection lacks required TLS credentials.
+	ErrTLSCredentialsRequired = errors.New("TLS credentials required for non-local connection")
+	// ErrInvalidTLSMode is returned when an unrecognized TLS policy mode is supplied.
+	ErrInvalidTLSMode = errors.New("invalid TLS mode")
+)
 
 // -----------------------------------------------------------------------------
 
@@ -43,6 +52,20 @@ func NormalizeTLSMode(mode string) string {
 		return "auto"
 	}
 	return normalized
+}
+
+// -----------------------------------------------------------------------------
+
+// ValidateTLSMode canonicalizes and strictly validates a TLS policy mode on the cold path.
+// Accepted modes: "auto", "remote_only", "strict", "required", "disabled" (empty defaults to "auto").
+func ValidateTLSMode(mode string) (string, error) {
+	normalized := NormalizeTLSMode(mode)
+	switch normalized {
+	case "auto", "remote_only", "strict", "required", "disabled":
+		return normalized, nil
+	default:
+		return "", fmt.Errorf("%w: %q (expected auto, remote_only, strict, required, or disabled)", ErrInvalidTLSMode, mode)
+	}
 }
 
 // -----------------------------------------------------------------------------

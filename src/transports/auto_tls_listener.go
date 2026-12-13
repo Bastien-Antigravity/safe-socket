@@ -52,10 +52,11 @@ func (c *peekedNetConn) Read(p []byte) (int, error) {
 
 // AutoTLSListener implements interfaces.TransportListener for dual-mode local plaintext + remote mTLS sockets.
 type AutoTLSListener struct {
-	Listener  net.Listener
-	Timeout   time.Duration
-	tlsMode   string
-	tlsConfig *tls.Config
+	Listener           net.Listener
+	Timeout            time.Duration
+	tlsMode            string
+	tlsConfig          *tls.Config
+	clientCertRequired bool
 }
 
 // -----------------------------------------------------------------------------
@@ -68,10 +69,17 @@ func ListenAutoTLS(
 	certFile, keyFile, caFile string,
 	verifyClient *bool,
 ) (interfaces.TransportListener, error) {
-	mode := utils.NormalizeTLSMode(tlsMode)
+	mode, err := utils.ValidateTLSMode(tlsMode)
+	if err != nil {
+		return nil, err
+	}
 	certFile = strings.TrimSpace(certFile)
 	keyFile = strings.TrimSpace(keyFile)
 	caFile = strings.TrimSpace(caFile)
+
+	if mode != "disabled" && verifyClient != nil && *verifyClient && caFile == "" {
+		return nil, fmt.Errorf("auto-tls listener with verifyClient=true requires caFile")
+	}
 
 	var tlsCfg *tls.Config
 	requireTLS := mode == "strict" || mode == "required" || mode == "remote_only"
@@ -92,7 +100,7 @@ func ListenAutoTLS(
 			}
 			shouldVerify := caFile != ""
 			if verifyClient != nil {
-				shouldVerify = *verifyClient && caFile != ""
+				shouldVerify = *verifyClient
 			}
 			if shouldVerify {
 				caPEM, err := os.ReadFile(caFile)
@@ -119,10 +127,11 @@ func ListenAutoTLS(
 	}
 
 	return &AutoTLSListener{
-		Listener:  ln,
-		Timeout:   timeout,
-		tlsMode:   mode,
-		tlsConfig: tlsCfg,
+		Listener:           ln,
+		Timeout:            timeout,
+		tlsMode:            mode,
+		tlsConfig:          tlsCfg,
+		clientCertRequired: tlsCfg != nil && tlsCfg.ClientAuth == tls.RequireAndVerifyClientCert,
 	}, nil
 }
 
@@ -174,6 +183,7 @@ func (l *AutoTLSListener) Accept() (interfaces.TransportConnection, error) {
 
 			socket := NewFramedTCPSocket(tlsConn, l.Timeout)
 			socket.IsTLS = true
+			socket.ClientCertRequired = l.clientCertRequired
 			socket.VerifiedPeerNames = utils.ExtractVerifiedCertIdentities(tlsConn.ConnectionState())
 			return socket, nil
 		}
@@ -184,9 +194,9 @@ func (l *AutoTLSListener) Accept() (interfaces.TransportConnection, error) {
 			return nil, fmt.Errorf("unauthorized plaintext connection from %s: strict TLS required", rawConn.RemoteAddr())
 		}
 
-		if (l.tlsConfig != nil || l.tlsMode == "remote_only") && !utils.GetMachineDetector().IsLocalAddress(rawConn.RemoteAddr().String()) {
+		if l.tlsMode != "disabled" && !utils.GetMachineDetector().IsLocalAddress(rawConn.RemoteAddr().String()) {
 			_ = rawConn.Close()
-			return nil, fmt.Errorf("unauthorized plaintext connection from non-local peer %s: tls-hello required", rawConn.RemoteAddr())
+			return nil, fmt.Errorf("%w: unauthorized plaintext connection from non-local peer %s in mode %q", utils.ErrTLSCredentialsRequired, rawConn.RemoteAddr(), l.tlsMode)
 		}
 
 		return NewFramedTCPSocket(pConn, l.Timeout), nil

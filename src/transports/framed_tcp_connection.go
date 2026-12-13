@@ -23,6 +23,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -38,17 +39,22 @@ var ErrFrameTooLarge = errors.New("frame payload exceeds MaxPayloadSize")
 
 // FramedTCPSocket implements interfaces.TransportConnection.
 // It uses a 4-byte BigEndian length header for every write.
+// Concurrent Read/ReadMessage calls are serialized via readMu while concurrent
+// Write calls are serialized independently via writeMu for full-duplex I/O.
 type FramedTCPSocket struct {
 	Conn                net.Conn
 	reader              *bufio.Reader
 	IsTLS               bool
+	ClientCertRequired  bool
 	VerifiedPeerNames   []string
 	idleTimeoutNs       atomic.Int64
 	lastReadDeadlineNs  atomic.Int64
 	lastWriteDeadlineNs atomic.Int64
 	customReadDeadline  atomic.Bool
 	customWriteDeadline atomic.Bool
+	readMu              sync.Mutex
 	writeMu             sync.Mutex
+	smallWriteBuf       [512]byte
 }
 
 // -----------------------------------------------------------------------------
@@ -237,10 +243,9 @@ func (s *FramedTCPSocket) Write(p []byte) (n int, err error) {
 
 	payloadLen := len(p)
 
-	// Fast Path 1: Small frames (<= 508B, including 0B heartbeats) use stack allocation (0 B/op)
+	// Fast Path 1: Small frames (<= 508B, including 0B heartbeats) reuse writeMu-guarded inline buffer (0 B/op, 0 allocs/op)
 	if payloadLen <= 508 {
-		var stackBuf [512]byte
-		frame := stackBuf[:4+payloadLen]
+		frame := s.smallWriteBuf[:4+payloadLen]
 		binary.BigEndian.PutUint32(frame[:4], uint32(payloadLen))
 		if payloadLen > 0 {
 			copy(frame[4:], p)
@@ -302,92 +307,130 @@ func (s *FramedTCPSocket) Write(p []byte) (n int, err error) {
 
 // -----------------------------------------------------------------------------
 
-// Read expects a 4-byte BigEndian length header, then reads that many bytes.
-// SAFE UPDATE: Uses Peek/Discard to ensure header is not lost if buffer is too short.
-// HEARTBEAT UPDATE: Automatically skips frames with length 0.
-func (s *FramedTCPSocket) Read(p []byte) (n int, err error) {
-	for {
-		s.refreshReadDeadline()
-		if s.Conn == nil || s.reader == nil {
-			return 0, io.EOF
+// peekFrameHeader peeks the 4-byte BigEndian length prefix without consuming it.
+// Caller must hold s.readMu. On partial-header timeout, buffered prefix bytes stay
+// intact inside s.reader; on mid-header EOF (1-3 bytes buffered), closes the stream
+// and returns io.ErrUnexpectedEOF.
+func (s *FramedTCPSocket) peekFrameHeader() (uint32, error) {
+	s.refreshReadDeadline()
+	if s.Conn == nil || s.reader == nil {
+		return 0, io.EOF
+	}
+	header, err := s.reader.Peek(4)
+	if err != nil {
+		if errors.Is(err, io.EOF) && s.reader.Buffered() > 0 {
+			_ = s.Conn.Close()
+			return 0, io.ErrUnexpectedEOF
 		}
-		// 1. Peek content check
-		// We need 4 bytes for header.
-		header, err := s.reader.Peek(4)
+		return 0, err
+	}
+
+	length := binary.BigEndian.Uint32(header)
+	if length > MaxPayloadSize {
+		_ = s.Conn.Close()
+		return 0, ErrFrameTooLarge
+	}
+	return length, nil
+}
+
+// -----------------------------------------------------------------------------
+
+// Read expects a 4-byte BigEndian length header, then reads that many bytes.
+// Uses Peek/Discard to ensure header is not lost on short buffer or partial-header timeout,
+// skips 0-length heartbeat frames, and closes the stream fail-closed on incomplete body reads.
+func (s *FramedTCPSocket) Read(p []byte) (n int, err error) {
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+
+	for {
+		length, err := s.peekFrameHeader()
 		if err != nil {
 			return 0, err
-		}
-
-		// 2. Decode Length
-		length := binary.BigEndian.Uint32(header)
-
-		// OOM PROTECTION: Reject oversized frames before allocation and close corrupted stream
-		if length > MaxPayloadSize {
-			_ = s.Conn.Close()
-			return 0, ErrFrameTooLarge
 		}
 
 		// HEARTBEAT: Length 0 frames are heartbeats. Consume and continue.
 		if length == 0 {
 			if _, err := s.reader.Discard(4); err != nil {
+				_ = s.Conn.Close()
 				return 0, err
 			}
 			continue
 		}
 
-		// 3. Check Buffer Size BEFORE consuming header
+		// Check Buffer Size BEFORE consuming header
 		if uint32(len(p)) < length {
 			return 0, io.ErrShortBuffer
 		}
 
-		// 4. Safe to proceed: Consume Header
+		// Safe to proceed: Consume Header
 		if _, err := s.reader.Discard(4); err != nil {
+			_ = s.Conn.Close()
 			return 0, err
 		}
 
-		// 5. Read Body
-		return io.ReadFull(s.reader, p[:length])
+		// Read Body (fail-closed if incomplete so payload bytes never desync framing)
+		n, err = io.ReadFull(s.reader, p[:length])
+		if err != nil {
+			_ = s.Conn.Close()
+			return n, fmt.Errorf("incomplete frame body: %w", err)
+		}
+		return n, nil
 	}
 }
 
 // -----------------------------------------------------------------------------
 
-// ReadMessage implements the dynamic read.
-// HEARTBEAT UPDATE: Automatically skips frames with length 0.
-func (s *FramedTCPSocket) ReadMessage() ([]byte, error) {
-	var header [4]byte
-	for {
-		s.refreshReadDeadline()
-		if s.Conn == nil || s.reader == nil {
-			return nil, io.EOF
-		}
-		// 1. Read Length into stack-allocated array
-		if _, err := io.ReadFull(s.reader, header[:]); err != nil {
-			return nil, err
-		}
-		length := binary.BigEndian.Uint32(header[:])
+// ReadMessageBounded reads a complete frame whose payload does not exceed maxBytes.
+// If the peeked frame length exceeds maxBytes, it returns io.ErrShortBuffer without
+// allocating the payload buffer or consuming the 4-byte header.
+func (s *FramedTCPSocket) ReadMessageBounded(maxBytes int) ([]byte, error) {
+	if maxBytes < 0 || maxBytes > MaxPayloadSize {
+		return nil, ErrFrameTooLarge
+	}
 
-		// OOM PROTECTION: Reject oversized frames before allocation and close corrupted stream
-		if length > MaxPayloadSize {
-			_ = s.Conn.Close()
-			return nil, ErrFrameTooLarge
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+
+	for {
+		length, err := s.peekFrameHeader()
+		if err != nil {
+			return nil, err
 		}
 
 		// HEARTBEAT: Length 0 frames are heartbeats. Consume and continue.
 		if length == 0 {
+			if _, err := s.reader.Discard(4); err != nil {
+				_ = s.Conn.Close()
+				return nil, err
+			}
 			continue
 		}
 
-		// 2. Allocate exact size
-		buf := make([]byte, length)
+		if int(length) > maxBytes {
+			return nil, io.ErrShortBuffer
+		}
 
-		// 3. Read Body
-		if _, err := io.ReadFull(s.reader, buf); err != nil {
+		if _, err := s.reader.Discard(4); err != nil {
+			_ = s.Conn.Close()
 			return nil, err
+		}
+
+		buf := make([]byte, length)
+		if _, err := io.ReadFull(s.reader, buf); err != nil {
+			_ = s.Conn.Close()
+			return nil, fmt.Errorf("incomplete frame body: %w", err)
 		}
 
 		return buf, nil
 	}
+}
+
+// -----------------------------------------------------------------------------
+
+// ReadMessage implements dynamic framed reads up to MaxPayloadSize.
+// Automatically skips 0-length heartbeat frames and fails closed on truncated bodies.
+func (s *FramedTCPSocket) ReadMessage() ([]byte, error) {
+	return s.ReadMessageBounded(MaxPayloadSize)
 }
 
 // -----------------------------------------------------------------------------

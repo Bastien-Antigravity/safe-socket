@@ -34,6 +34,15 @@ python3 tests/polyglot/matrix_test.py
 ```
 *Note: Ensure `cargo` (Rust) and `g++` (C++) are installed to include them in the matrix validation.*
 
+### Standalone CI Portability & C ABI Verification
+```bash
+# Verify standalone build and tests without workspace go.work overrides
+make verify-standalone
+
+# Rebuild libsafesocket and verify C ABI v1 header + C++/Rust compilation
+make verify-abi
+```
+
 ### Coverage Reports
 To generate and view a coverage report:
 ```bash
@@ -42,42 +51,43 @@ go tool cover -html=coverage.out
 ```
 
 ## Critical Safety Scenarios
-...
 
-We have implemented specialized tests for the "Safe" aspects of the library:
+We have implemented specialized tests covering concurrency, framing integrity, security boundaries, and crash recovery:
 
-### 1. Inactivity Death (Deadlines)
-Verifies that if a peer goes silent, the connection correctly closes after the `IdleTimeout`. 
-- **Key Test**: `TestServerConfigDeadline` (in `src/facade/shutdown_test.go`).
-- **Logic**: Even if the server is sending heartbeats, its own write activity must not refresh its read deadline.
+### 1. Inactivity Death, Lifecycle Races & Graceful Shutdown
+Verifies idle deadline expiry, atomic `SocketClient.Open()`/`Close()` transitions (including dial cancellation), `SocketServer.ShutdownTimeout`, and synchronous worker teardown.
+- **Key Tests**: `TestServerConfigDeadline`, `TestClientDynamicDeadline`, `TestIdleTimeoutRefresh` (`cmd/test/deadline_test.go`), `TestSynchronousShutdown`, `TestShutdownWithUncooperativeClient` (`src/facade/shutdown_test.go`), and `TestSocketClient_*` / `TestSocketServer_*` / `TestHeartbeatConnection_DeterministicShutdown` / `TestTelemetryFlushBarrier_DeterministicCompletion` (`src/facade/lifecycle_race_test.go`).
 
 ### 2. Adaptive Heartbeat Thresholds
-Verifies that heartbeats are correctly disabled when the deadline is too low to prevent unnecessary CPU overhead.
-- **Thresholds**: 300ms (Network), 150ms (Local), 50ms (SHM).
+Verifies that heartbeats honor the `2.5x` safety ratio and are disabled below transport thresholds (`300ms` Network, `150ms` Local, `50ms` SHM).
+- **Key Tests**: `TestHeartbeatAudit` (`cmd/test/heartbeat_audit_test.go`) and `TestDynamicHeartbeatRestart` (`src/facade/heartbeat_restart_test.go`).
 
-### 3. Identity Verification & Slow-Loris Handshake Isolation
-Ensures that identity is preserved and extractable via `GetIdentity(conn)` and that stalled/incomplete handshakes fail cleanly within `HandshakeTimeout` without blocking for runtime `IdleTimeout`.
-- **Key Tests**: `TestTCP_Hello`, `TestSHM_HelloIdentityAndReconnect` (`cmd/test/factory_test.go`), `TestHandshakeSlowLorisTimeout` (`cmd/test/probe_resilience_test.go`), and `TestRoleSegregatedClientAndServer` (`src/factory/socket_factory_test.go`).
+### 3. Framed TCP Serialization, Partial Frames & Slow-Loris Isolation
+Verifies serialized concurrent `Read`/`ReadMessage`, lossless partial-header timeout recovery, fail-closed closure on truncated headers/bodies, header-bounded `ReadMessageBounded`, and Slow-Loris handshake rejection.
+- **Key Tests**: `TestFramedTCP_*` (`src/transports/framed_tcp_connection_test.go`), `TestOOMProtection*` (`src/transports/oom_test.go`), `TestTCPProbeResilience`, `TestTCPInvalidProtocolFailsStrictly`, `TestHandshakeSlowLorisTimeout` (`cmd/test/probe_resilience_test.go`), and `TestRoleSegregatedClientAndServer` (`src/factory/socket_factory_test.go`).
 
-### 4. TLS & Encryption
-Verifies that TLS connections are established correctly and identity handshakes are performed over encrypted channels.
-- **Key Test**: `TestTLS_Hello` (in `cmd/test/factory_test.go`) and `TestFramedTCPSocket_TLSSocketOptions` (`src/transports/framed_tcp_connection_test.go`).
-- **Logic**: Confirms that certificates are correctly loaded, mutual authentication works, and `TCP_NODELAY`/`SO_KEEPALIVE`/4MB buffers are applied to `*tls.Conn`.
+### 4. Dual-Mode `auto-hello` TLS, mTLS Identity Binding & Fail-Closed Policy
+Verifies local plaintext + remote mTLS multiplexing on one port, rejection of unprovisioned remote plaintext (`ErrTLSCredentialsRequired`), unknown `TLSMode` (`ErrInvalidTLSMode`), expired/not-yet-valid certs, wrong `ServerName`, empty-CN/SAN cert bypass prevention, `GetPeerVerification`, and `*tls.Conn` socket option unwrapping.
+- **Key Tests**: `auto_tls_test.go`, `TestTLS_Hello` (`cmd/test/factory_test.go`), and `TestFramedTCP_TLSUnwrapAndCloseOnPartialWrite` (`src/transports/framed_tcp_connection_test.go`).
 
-### 5. Infinite Wait (Forever) & Benchmarks (`-benchmem`)
-Confirms that setting `idleTimeout = 0` or `DisableTimeout: true` clears all system deadlines, and tracks hot-path frame allocations via reproducible benchmarks (`Global Rule #11.10`).
-- **Key Tests & Benchmarks**: `TestForeverTimeoutParity` (`src/transports/forever_test.go`), `BenchmarkFramedTCP_SmallFrameZeroAlloc`, `BenchmarkFramedTCP_LargeFrameThroughput`, and `BenchmarkSHM_Throughput` (`src/transports/benchmark_test.go`).
+### 5. Reliable UDP Ordering, UDP Session Reaping & SHM Exclusive Ownership
+Verifies sliding-window RUDP ordering, duplicate suppression, terminal `ErrDeliveryFailed`, UDP overflow counters & idle session reaping, SHM `0600` permissions, exclusive atomic client claim (`ErrShmBusy`), monotonic `SessionGen`, and dead-PID zombie reclamation.
+- **Key Tests**: `src/facade/reliable_connection_test.go`, `src/transports/shm_ownership_test.go`, `src/transports/shm_phase3_test.go`, and `TestSHM_FullExchange` / `TestSHM_HelloIdentityAndReconnect` (`cmd/test/factory_test.go`).
+
+### 6. Infinite Wait (Forever), Zombie Detection & Benchmarks (`-benchmem`)
+Confirms `SetIdleTimeout(0)` / `DisableTimeout: true` clears deadlines, silent peers time out cleanly, and hot-path throughput/allocations stay regression-tested (`0 B/op`, `0 allocs/op` on `BenchmarkFramedTCP_SmallFrameZeroAlloc`).
+- **Key Tests & Benchmarks**: `TestForeverTimeoutParity` (`src/transports/forever_test.go`), `TestZombieDetection` (`src/transports/zombie_test.go`), `src/transports/benchmark_test.go`, and `benchmarks_test.go` (`BenchmarkMatrix_TCP`, `BenchmarkMatrix_MTLS`, `BenchmarkMatrix_SHM`, `BenchmarkMatrix_RUDP`, `BenchmarkMatrix_TCP_Concurrency`).
 ```bash
-go test -bench=. -benchmem ./src/transports/...
+go test -run=^$ -bench=. -benchmem . ./src/transports
 ```
 
-### 6. Zombie Connection Detection
-Simulates a peer that is connected but completely silent.
-- **Key Test**: `TestZombieDetection` (in `src/transports/zombie_test.go`).
+## Integration & Stress Suites (`cmd/test/`)
 
-## Simulation Tools (`cmd/test/`)
-
-The `cmd/test/` directory contains scenario-based tests that simulate real-world conditions:
-- **`scenario_test.go`**: Custom parameters for Handshake, Data Deadline, and Heartbeat.
-- **`stress_test.go`**: High-frequency message exchange to verify stability under load.
-- **`shm_test.go`**: Verifies Shared Memory ring buffer synchronization between producer and consumer.
+The `cmd/test/` directory contains integration and load tests:
+- **`deadline_test.go`**: Server/client idle deadlines and dynamic refreshes.
+- **`factory_test.go`**: End-to-end TCP, TCP-Hello, TLS-Hello, UDP, UDP-Hello, Reliable UDP, and SHM exchanges.
+- **`heartbeat_audit_test.go`**: `2.5x` safety ratio verification across TCP, UDP, and SHM.
+- **`identity_test.go`**: `GetIdentity` wrapper traversal tests.
+- **`probe_resilience_test.go`**: 0-byte TCP health probes, invalid protocol traffic, and Slow-Loris timeouts.
+- **`scenario_test.go`**: Custom handshake, deadline, and heartbeat combinations.
+- **`stress_test.go`**: 100-client concurrency and 200-cycle rapid reconnect stress tests.

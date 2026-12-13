@@ -18,9 +18,13 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"os"
+	"sync"
 	"testing"
 	"time"
 )
@@ -316,4 +320,213 @@ func TestFramedTCP_TLSUnwrapAndCloseOnPartialWrite(t *testing.T) {
 	if !mock.closed {
 		t.Fatal("Expected partial/failed Write to close underlying socket immediately")
 	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestFramedTCP_ConcurrentReadAndReadMessageSerialization(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	const totalFrames = 200
+	writerDone := make(chan error, 1)
+	go func() {
+		conn, aErr := ln.Accept()
+		if aErr != nil {
+			writerDone <- aErr
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		srv := NewFramedTCPSocket(conn, 3*time.Second)
+		for i := 0; i < totalFrames; i++ {
+			msg := fmt.Sprintf("frame-%04d", i)
+			if _, wErr := srv.Write([]byte(msg)); wErr != nil {
+				writerDone <- wErr
+				return
+			}
+		}
+		writerDone <- nil
+	}()
+
+	cliConn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer func() { _ = cliConn.Close() }()
+	cli := NewFramedTCPSocket(cliConn, 3*time.Second)
+
+	var seenMu sync.Mutex
+	seen := make(map[string]int, totalFrames)
+	var wg sync.WaitGroup
+
+	// 16 concurrent readers mixing Read() and ReadMessage() on the same FramedTCPSocket
+	for w := 0; w < 16; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			buf := make([]byte, 64)
+			for {
+				var payload string
+				var rErr error
+				if workerID%2 == 0 {
+					var msg []byte
+					msg, rErr = cli.ReadMessage()
+					payload = string(msg)
+				} else {
+					var n int
+					n, rErr = cli.Read(buf)
+					payload = string(buf[:n])
+				}
+				if rErr != nil {
+					return
+				}
+				seenMu.Lock()
+				seen[payload]++
+				seenMu.Unlock()
+			}
+		}(w)
+	}
+
+	if err := <-writerDone; err != nil {
+		t.Fatalf("writer error: %v", err)
+	}
+	wg.Wait()
+
+	if len(seen) != totalFrames {
+		t.Fatalf("expected %d unique intact frames across concurrent readers, got %d", totalFrames, len(seen))
+	}
+	for i := 0; i < totalFrames; i++ {
+		key := fmt.Sprintf("frame-%04d", i)
+		if seen[key] != 1 {
+			t.Fatalf("frame %q count = %d, want 1", key, seen[key])
+		}
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestFramedTCP_FragmentedHeaderAndPartialHeaderTimeoutRecovery(t *testing.T) {
+	serverConn, clientConn := net.Pipe()
+	defer func() { _ = serverConn.Close() }()
+	defer func() { _ = clientConn.Close() }()
+
+	readerSock := NewFramedTCPSocket(serverConn, 0)
+	payload := []byte("recovered-after-partial-header-timeout")
+
+	var frame []byte
+	var hdr [4]byte
+	binary.BigEndian.PutUint32(hdr[:], uint32(len(payload)))
+	frame = append(frame, hdr[:]...)
+	frame = append(frame, payload...)
+
+	// 1. Write only first 2 bytes of the 4-byte header, then trigger a read deadline timeout
+	wroteTwo := make(chan struct{})
+	go func() {
+		_, _ = clientConn.Write(frame[:2])
+		close(wroteTwo)
+	}()
+
+	_ = readerSock.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
+	_, err := readerSock.ReadMessage()
+	<-wroteTwo
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected timeout on partial 2-byte header, got %v", err)
+	}
+
+	// 2. Extend deadline and stream remaining 2 header bytes (1 byte at a time) + fragmented body
+	_ = readerSock.SetReadDeadline(time.Now().Add(2 * time.Second))
+	go func() {
+		_, _ = clientConn.Write(frame[2:3])
+		time.Sleep(5 * time.Millisecond)
+		_, _ = clientConn.Write(frame[3:4])
+		time.Sleep(5 * time.Millisecond)
+		mid := 4 + len(payload)/2
+		_, _ = clientConn.Write(frame[4:mid])
+		time.Sleep(5 * time.Millisecond)
+		_, _ = clientConn.Write(frame[mid:])
+	}()
+
+	got, err := readerSock.ReadMessage()
+	if err != nil {
+		t.Fatalf("expected lossless recovery after partial header timeout, got err: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("recovered payload mismatch: got %q, want %q", got, payload)
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestFramedTCP_TruncatedHeaderEOFAndPartialBodyClosesStream(t *testing.T) {
+	t.Run("CleanZeroByteEOF", func(t *testing.T) {
+		srv, cli := net.Pipe()
+		sock := NewFramedTCPSocket(srv, 0)
+		_ = cli.Close()
+		_, err := sock.ReadMessage()
+		if !errors.Is(err, io.EOF) {
+			t.Fatalf("expected clean io.EOF on 0-byte disconnect, got %v", err)
+		}
+	})
+
+	t.Run("TruncatedHeaderEOFClosesAndReturnsUnexpectedEOF", func(t *testing.T) {
+		srv, cli := net.Pipe()
+		sock := NewFramedTCPSocket(srv, 0)
+		go func() {
+			_, _ = cli.Write([]byte{0x00, 0x00})
+			_ = cli.Close()
+		}()
+		_, err := sock.ReadMessage()
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("expected io.ErrUnexpectedEOF on 2-byte truncated header, got %v", err)
+		}
+	})
+
+	t.Run("PartialBodyTimeoutClosesStreamFailClosed", func(t *testing.T) {
+		srv, cli := net.Pipe()
+		defer func() { _ = cli.Close() }()
+		sock := NewFramedTCPSocket(srv, 0)
+
+		go func() {
+			var hdr [4]byte
+			binary.BigEndian.PutUint32(hdr[:], 100)
+			_, _ = cli.Write(hdr[:])
+			_, _ = cli.Write(bytes.Repeat([]byte("Z"), 20)) // Only 20 of 100 bytes sent
+		}()
+
+		_ = sock.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		_, err := sock.ReadMessage()
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("expected timeout on incomplete body, got %v", err)
+		}
+
+		// Underlying connection MUST have been closed to prevent payload-as-header desync
+		_ = sock.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		if _, followErr := sock.ReadMessage(); followErr == nil {
+			t.Fatal("expected stream to remain closed after partial body timeout")
+		}
+	})
+
+	t.Run("ReadMessageBoundedPreservesHeaderOnShortLimit", func(t *testing.T) {
+		srv, cli := net.Pipe()
+		defer func() { _ = srv.Close() }()
+		defer func() { _ = cli.Close() }()
+		reader := NewFramedTCPSocket(srv, 2*time.Second)
+		writer := NewFramedTCPSocket(cli, 2*time.Second)
+
+		payload := []byte("bounded-header-preservation-payload")
+		go func() {
+			_, _ = writer.Write(payload)
+		}()
+
+		if _, err := reader.ReadMessageBounded(8); !errors.Is(err, io.ErrShortBuffer) {
+			t.Fatalf("expected io.ErrShortBuffer for oversized bounded read, got %v", err)
+		}
+		full, err := reader.ReadMessageBounded(1024)
+		if err != nil || !bytes.Equal(full, payload) {
+			t.Fatalf("expected preserved frame %q, got %q err=%v", payload, full, err)
+		}
+	})
 }

@@ -25,10 +25,30 @@ import (
 	"github.com/Bastien-Antigravity/safe-socket/src/models"
 	"github.com/Bastien-Antigravity/safe-socket/src/schemas"
 	"github.com/Bastien-Antigravity/safe-socket/src/transports"
+	"github.com/Bastien-Antigravity/safe-socket/src/utils"
 )
 
-// ErrFrameTooLarge is returned when an incoming frame header exceeds MaxPayloadSize.
-var ErrFrameTooLarge = transports.ErrFrameTooLarge
+// Sentinel transport, protocol, and security errors.
+var (
+	ErrFrameTooLarge          = transports.ErrFrameTooLarge
+	ErrTLSCredentialsRequired = utils.ErrTLSCredentialsRequired
+	ErrInvalidTLSMode         = utils.ErrInvalidTLSMode
+	ErrDeliveryFailed         = facade.ErrDeliveryFailed
+	ErrShmBusy                = transports.ErrShmBusy
+)
+
+// Peer identity verification level aliases.
+type (
+	PeerAuthLevel    = models.PeerAuthLevel
+	PeerVerification = models.PeerVerification
+)
+
+const (
+	PeerAuthNone                 = models.PeerAuthNone
+	PeerAuthClaimed              = models.PeerAuthClaimed
+	PeerAuthTLSVerified          = models.PeerAuthTLSVerified
+	PeerAuthServiceAuthenticated = models.PeerAuthServiceAuthenticated
+)
 
 // Socket is an alias for the unified Facade to simplify usage.
 type Socket = interfaces.Socket
@@ -131,6 +151,43 @@ func GetIdentity(conn interfaces.TransportConnection) *Identity {
 
 // -----------------------------------------------------------------------------
 
+// GetPeerVerification extracts the explicit cryptographic verification state (claimed vs mTLS verified)
+// from a potentially wrapped connection. UDP envelopes are always reported as PeerAuthClaimed.
+func GetPeerVerification(conn interfaces.TransportConnection) (PeerVerification, bool) {
+	if conn == nil {
+		return PeerVerification{}, false
+	}
+
+	if hc, ok := conn.(*facade.HandshakeConnection); ok {
+		return hc.Verification, true
+	}
+
+	if ec, ok := conn.(*facade.EnvelopedConnection); ok {
+		claimed := ec.LastSenderID()
+		level := PeerAuthNone
+		if claimed != "" {
+			level = PeerAuthClaimed
+		}
+		return PeerVerification{
+			Level:       level,
+			ClaimedName: claimed,
+			IsTLS:       false,
+		}, true
+	}
+
+	if hb, ok := conn.(*facade.HeartbeatConnection); ok {
+		return GetPeerVerification(hb.TransportConnection)
+	}
+
+	if tc, ok := conn.(*facade.TelemetryConnection); ok {
+		return GetPeerVerification(tc.TransportConnection)
+	}
+
+	return PeerVerification{}, false
+}
+
+// -----------------------------------------------------------------------------
+
 // Telemetry Switch & Hook Exports (Lock-Free Atomic)
 
 type (
@@ -184,6 +241,11 @@ func FlushTelemetry(timeout time.Duration) bool {
 // DroppedTelemetryEvents returns the count of dropped events due to buffer saturation.
 func DroppedTelemetryEvents() uint64 {
 	return facade.DroppedTelemetryEvents()
+}
+
+// ProcessedTelemetryEvents returns the count of telemetry events completed by the hook callback.
+func ProcessedTelemetryEvents() uint64 {
+	return facade.ProcessedTelemetryEvents()
 }
 
 // -----------------------------------------------------------------------------

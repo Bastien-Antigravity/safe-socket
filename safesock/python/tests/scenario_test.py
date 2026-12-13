@@ -114,6 +114,47 @@ class TestScenarioCustomParameters(unittestTestCase):
             finally:
                 client.close()
 
+    # -------------------------------------------------------------------------------------------
+
+    def test_c_abi_boundary_validation(self) -> None:
+        addr = _allocate_ephemeral_addr()
+        server_errors = []
+
+        with safesocket.create("tcp-hello:py-abi-srv", addr, socket_type="server", auto_connect=True) as server:
+            def _serve() -> None:
+                try:
+                    with server.accept() as conn:
+                        with self.assertRaises(safesocket.SafeSocketError):
+                            conn.receive(-1)
+                        # Frame is 24 bytes; bounded read of 8 bytes must fail cleanly without losing frame
+                        with self.assertRaises(safesocket.SafeSocketError):
+                            conn.receive(8)
+                        full_data = conn.receive(128)
+                        if full_data != b"BOUNDED_ABI_FRAME_24BYTE":
+                            server_errors.append(f"unexpected bounded payload: {full_data!r}")
+                            return
+                        conn.send(b"ABI_OK")
+                except Exception as exc:
+                    server_errors.append(str(exc))
+
+            srv_thread = threadCreate(target=_serve, daemon=True)
+            srv_thread.start()
+            timeSleep(0.05)
+
+            with safesocket.create("tcp-hello:py-abi-cli", addr, socket_type="client", auto_connect=True) as client:
+                with self.assertRaises(safesocket.SafeSocketError):
+                    client.receive(-4)
+                with self.assertRaises(safesocket.SafeSocketError):
+                    client.set_idle_timeout(float("nan"))
+                # Zero-length frame (heartbeat) must succeed cleanly without crashing C ABI
+                client.send(b"")
+                client.send(b"BOUNDED_ABI_FRAME_24BYTE")
+                reply = client.receive(64)
+                self.assertEqual(reply, b"ABI_OK")
+
+            srv_thread.join(timeout=2.0)
+            self.assertEqual(server_errors, [])
+
 
 # -----------------------------------------------------------------------------------------------
 

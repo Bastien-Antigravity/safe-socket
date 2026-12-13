@@ -49,6 +49,8 @@ type ShmTransport struct {
 	PeerActivity             *uint64
 	MyPID                    *uint64
 	PeerPID                  *uint64
+	SessionGen               *uint64
+	expectedGen              uint64
 	lastObservedPeerActivity uint64
 	readDeadline             atomic.Int64
 	writeDeadline            atomic.Int64
@@ -68,6 +70,7 @@ func NewShmTransport(f *os.File, m mmap.MMap, role string, timeout time.Duration
 	srvPID := (*uint64)(unsafe.Pointer(&m[OffsetServerPID]))
 	cliStatus := (*uint64)(unsafe.Pointer(&m[OffsetClientStatus]))
 	cliPID := (*uint64)(unsafe.Pointer(&m[OffsetClientPID]))
+	sessionGen := (*uint64)(unsafe.Pointer(&m[OffsetSessionGen]))
 	srvActivity := (*uint64)(unsafe.Pointer(&m[OffsetServerActivity]))
 	cliActivity := (*uint64)(unsafe.Pointer(&m[OffsetClientActivity]))
 
@@ -122,6 +125,7 @@ func NewShmTransport(f *os.File, m mmap.MMap, role string, timeout time.Duration
 		PeerActivity:             peerActivity,
 		MyPID:                    myPID,
 		PeerPID:                  peerPID,
+		SessionGen:               sessionGen,
 		lastObservedPeerActivity: atomic.LoadUint64(peerActivity),
 		idleTimeout:              timeout,
 		unmapped:                 &atomic.Bool{},
@@ -155,6 +159,7 @@ func (t *ShmTransport) newSessionHandle(timeout time.Duration, onClose func() er
 		PeerActivity:             t.PeerActivity,
 		MyPID:                    t.MyPID,
 		PeerPID:                  t.PeerPID,
+		SessionGen:               t.SessionGen,
 		lastObservedPeerActivity: atomic.LoadUint64(t.PeerActivity),
 		idleTimeout:              timeout,
 		unmapped:                 t.unmapped,
@@ -243,6 +248,10 @@ func (t *ShmTransport) Write(p []byte) (n int, err error) {
 			t.mmapMu.RUnlock()
 			return 0, io.ErrClosedPipe
 		}
+		if t.expectedGen != 0 && t.SessionGen != nil && atomic.LoadUint64(t.SessionGen) != t.expectedGen {
+			t.mmapMu.RUnlock()
+			return 0, io.ErrClosedPipe
+		}
 
 		tail := atomic.LoadUint64(t.ProduceTail)
 		head := atomic.LoadUint64(t.ProduceHead)
@@ -283,17 +292,27 @@ func (t *ShmTransport) Write(p []byte) (n int, err error) {
 
 // Read (Consumer Role) reads a framed payload into the caller's slice p.
 func (t *ShmTransport) Read(p []byte) (n int, err error) {
-	_, n, err = t.readFrame(p, false)
+	_, n, err = t.readFrameBounded(p, false, 0)
 	return n, err
 }
 
 // ReadMessage for SHM reads exactly one frame into a newly allocated buffer.
 func (t *ShmTransport) ReadMessage() ([]byte, error) {
-	buf, _, err := t.readFrame(nil, true)
+	buf, _, err := t.readFrameBounded(nil, true, 0)
 	return buf, err
 }
 
-func (t *ShmTransport) readFrame(dst []byte, allocate bool) ([]byte, int, error) {
+// ReadMessageBounded reads one SHM frame whose payload size does not exceed maxBytes,
+// returning io.ErrShortBuffer before consuming the frame or allocating a buffer if larger.
+func (t *ShmTransport) ReadMessageBounded(maxBytes int) ([]byte, error) {
+	if maxBytes < 0 || uint64(maxBytes) > BufferDataSize {
+		return nil, ErrFrameTooLarge
+	}
+	buf, _, err := t.readFrameBounded(nil, true, maxBytes)
+	return buf, err
+}
+
+func (t *ShmTransport) readFrameBounded(dst []byte, allocate bool, maxBytes int) ([]byte, int, error) {
 	t.readMu.Lock()
 	defer t.readMu.Unlock()
 
@@ -305,6 +324,10 @@ func (t *ShmTransport) readFrame(dst []byte, allocate bool) ([]byte, int, error)
 
 		t.mmapMu.RLock()
 		if t.closed.Load() || t.unmapped.Load() {
+			t.mmapMu.RUnlock()
+			return nil, 0, io.EOF
+		}
+		if t.expectedGen != 0 && t.SessionGen != nil && atomic.LoadUint64(t.SessionGen) != t.expectedGen {
 			t.mmapMu.RUnlock()
 			return nil, 0, io.EOF
 		}
@@ -385,6 +408,11 @@ func (t *ShmTransport) readFrame(dst []byte, allocate bool) ([]byte, int, error)
 			return nil, int(length), nil
 		}
 
+		if maxBytes > 0 && length > uint64(maxBytes) {
+			t.mmapMu.RUnlock()
+			return nil, 0, io.ErrShortBuffer
+		}
+
 		buf := make([]byte, length)
 		t.readFromRing(head+4, buf)
 		atomic.AddUint64(t.ConsumeHead, 4+length)
@@ -412,8 +440,14 @@ func (t *ShmTransport) Close() error {
 	t.unmapped.Store(true)
 
 	if t.Role == "client" && t.ClientStatus != nil {
+		if t.MyPID != nil {
+			atomic.StoreUint64(t.MyPID, 0)
+		}
 		atomic.StoreUint64(t.ClientStatus, StatusIdle)
 	} else if t.Role == "server" && t.ServerStatus != nil {
+		if t.MyPID != nil {
+			atomic.StoreUint64(t.MyPID, 0)
+		}
 		atomic.StoreUint64(t.ServerStatus, StatusIdle)
 	}
 

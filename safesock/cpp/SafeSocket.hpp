@@ -55,18 +55,23 @@ public:
     SafeSocketConnection& operator=(const SafeSocketConnection&) = delete;
 
     void send(const std::vector<uint8_t>& data) {
-        if (SafeSocket_Send(handle_, (unsigned char*)data.data(), static_cast<int>(data.size())) == -1) {
+        unsigned char* ptr = data.empty() ? nullptr : const_cast<unsigned char*>(data.data());
+        if (SafeSocket_Send(handle_, ptr, static_cast<int>(data.size())) == -1) {
             throw SafeSocketError(getLastError());
         }
     }
 
     std::vector<uint8_t> receive(int max_length = 65535) {
-        std::vector<uint8_t> buffer(max_length);
-        int n = SafeSocket_Receive(handle_, (unsigned char*)buffer.data(), max_length);
+        if (max_length < 0) {
+            throw SafeSocketError("invalid negative max_length");
+        }
+        std::vector<uint8_t> buffer(static_cast<size_t>(max_length));
+        unsigned char* ptr = buffer.empty() ? nullptr : buffer.data();
+        int n = SafeSocket_Receive(handle_, ptr, max_length);
         if (n == -1) {
             throw SafeSocketError(getLastError());
         }
-        buffer.resize(n);
+        buffer.resize(static_cast<size_t>(n));
         return buffer;
     }
 
@@ -152,18 +157,23 @@ public:
     }
 
     void send(const std::vector<uint8_t>& data) {
-        if (SafeSocket_Send(handle_, (unsigned char*)data.data(), static_cast<int>(data.size())) == -1) {
+        unsigned char* ptr = data.empty() ? nullptr : const_cast<unsigned char*>(data.data());
+        if (SafeSocket_Send(handle_, ptr, static_cast<int>(data.size())) == -1) {
             throw SafeSocketError(getLastError());
         }
     }
 
     std::vector<uint8_t> receive(int max_length = 65535) {
-        std::vector<uint8_t> buffer(max_length);
-        int n = SafeSocket_Receive(handle_, (unsigned char*)buffer.data(), max_length);
+        if (max_length < 0) {
+            throw SafeSocketError("invalid negative max_length");
+        }
+        std::vector<uint8_t> buffer(static_cast<size_t>(max_length));
+        unsigned char* ptr = buffer.empty() ? nullptr : buffer.data();
+        int n = SafeSocket_Receive(handle_, ptr, max_length);
         if (n == -1) {
             throw SafeSocketError(getLastError());
         }
-        buffer.resize(n);
+        buffer.resize(static_cast<size_t>(n));
         return buffer;
     }
 

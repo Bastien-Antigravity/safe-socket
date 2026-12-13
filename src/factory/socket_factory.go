@@ -167,10 +167,32 @@ func prepareProfileAndConfig(profileName, address string, config models.SocketCo
 		config.IsAutoProfile = true
 	}
 
+	// 4. Cold-path TLS mode and verified-identity policy validation
+	if strings.TrimSpace(config.TLSMode) != "" || profileKey == "auto" || profileKey == "auto-hello" || profileKey == "tls" || profileKey == "tls-hello" {
+		normalizedMode, modeErr := utils.ValidateTLSMode(config.TLSMode)
+		if modeErr != nil {
+			return nil, config, modeErr
+		}
+		if strings.TrimSpace(config.TLSMode) != "" {
+			config.TLSMode = normalizedMode
+		}
+	}
+
 	p, err := createProfile(profileName, address, st, timeout, config.TLSMode)
 	if err != nil {
 		return nil, config, err
 	}
+
+	if config.RequireVerifiedIdentity {
+		tr := p.GetTransport()
+		if tr == interfaces.TransportUDP || tr == interfaces.TransportShm || tr == interfaces.TransportFramedTCP {
+			return nil, config, fmt.Errorf("RequireVerifiedIdentity is not supported for non-TLS transport %q", tr)
+		}
+		if utils.NormalizeTLSMode(config.TLSMode) == "disabled" {
+			return nil, config, fmt.Errorf("RequireVerifiedIdentity cannot be combined with TLSMode=disabled")
+		}
+	}
+
 	return p, config, nil
 }
 
@@ -188,7 +210,7 @@ func createProfile(profileName, address string, st interfaces.SocketType, timeou
 	// Intelligent auto-encryption profile:
 	// - Server: binds dual-mode AutoTLS listener (plaintext local + mTLS remote on one port).
 	// - Client: selects plain TCP for same-machine addresses and mTLS for remote addresses
-	//   (unless overridden by TLSMode = "strict" | "disabled").
+	//   (unless overridden by TLSMode = "strict" | "required" | "disabled").
 	case "auto-hello", "auto":
 		if st == interfaces.SocketTypeServer {
 			if identity == "" {
@@ -197,7 +219,10 @@ func createProfile(profileName, address string, st interfaces.SocketType, timeou
 			return profiles.NewAutoHelloServerProfile(identity, address, timeout), nil
 		}
 
-		mode := utils.NormalizeTLSMode(tlsMode)
+		mode, err := utils.ValidateTLSMode(tlsMode)
+		if err != nil {
+			return nil, err
+		}
 		useTLS := false
 		switch mode {
 		case "disabled":

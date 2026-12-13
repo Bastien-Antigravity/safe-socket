@@ -17,6 +17,8 @@ package transports
 // =============================================================================
 
 import (
+	"errors"
+	"os"
 	"runtime"
 	"sync/atomic"
 	"time"
@@ -24,9 +26,15 @@ import (
 
 // -----------------------------------------------------------------------------
 
+// ErrShmBusy is returned when an SHM session is already exclusively owned by a live peer process.
+var ErrShmBusy = errors.New("shared memory session already owned by active peer")
+
+// DefaultShmFileMode restricts SHM backing files to owner read/write by default.
+const DefaultShmFileMode os.FileMode = 0600
+
 // SPSC Ring Buffer Header Layout (128-byte cache-line isolated per atomic cursor):
 // [0]   : HeadA          [512] : ServerStatus (+ ServerPID @520)
-// [128] : TailA          [640] : ClientStatus (+ ClientPID @648)
+// [128] : TailA          [640] : ClientStatus (+ ClientPID @648, SessionGen @656)
 // [256] : HeadB          [768] : ServerActivity
 // [384] : TailB          [896] : ClientActivity
 // [1024-...] : Ring Data Buffers (Buffer A then Buffer B)
@@ -51,15 +59,17 @@ const (
 	OffsetServerPID      = 520
 	OffsetClientStatus   = 640
 	OffsetClientPID      = 648
+	OffsetSessionGen     = 656
 	OffsetServerActivity = 768
 	OffsetClientActivity = 896
 )
 
 // Status Values
 const (
-	StatusIdle      = 0
-	StatusListening = 1
-	StatusConnected = 2
+	StatusIdle       = 0
+	StatusListening  = 1
+	StatusConnected  = 2
+	StatusConnecting = 3
 )
 
 // -----------------------------------------------------------------------------

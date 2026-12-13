@@ -20,10 +20,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strings"
-	"time"
-
+	"net"
 	"sync"
+	"time"
 
 	"github.com/Bastien-Antigravity/safe-socket/src/interfaces"
 	"github.com/Bastien-Antigravity/safe-socket/src/models"
@@ -34,20 +33,28 @@ import (
 
 // -----------------------------------------------------------------------------
 
+type serverState uint8
+
+const (
+	serverIdle serverState = iota
+	serverListening
+	serverClosing
+)
+
 // SocketServer implements the interfaces.Socket interface for Server-side operations.
-// It handles listening for connections (Listen) and accepting them (Accept).
-// It also executes the handshake protocol (if configured) during Accept.
-// Client-side methods (Open, Send, Receive) will return errors, as the Server itself
-// does not send/receive data directly; the *accepted connection* does.
+// It handles listening for connections (Listen), accepting them (Accept), executing
+// handshakes + cryptographic mTLS identity checks, and atomic connection registration
+// synchronized against ShutdownTimeout-bounded draining on Close().
 type SocketServer struct {
 	Profile     interfaces.SocketProfile
 	Config      models.SocketConfig
 	listener    interfaces.TransportListener
 	Logger      interfaces.Logger
 	wg          sync.WaitGroup
-	mu          sync.RWMutex
+	mu          sync.Mutex
+	state       serverState
+	closeDone   chan struct{}
 	activeConns map[*trackingConnection]struct{}
-	connMu      sync.Mutex
 }
 
 // -----------------------------------------------------------------------------
@@ -69,7 +76,7 @@ func (s *SocketServer) Listen() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.listener != nil {
+	if s.state != serverIdle || s.listener != nil {
 		return errors.New("server already listening")
 	}
 
@@ -98,7 +105,7 @@ func (s *SocketServer) Listen() error {
 	case interfaces.TransportUDP:
 		ln, err = transports.ListenUDP(s.Profile.GetAddress(), timeout)
 	case interfaces.TransportShm:
-		ln, err = transports.ListenShm(s.Profile.GetAddress(), timeout)
+		ln, err = transports.ListenShmWithPerm(s.Profile.GetAddress(), timeout, s.Config.ShmPerm)
 	default:
 		return errors.New("unsupported transport type for listening")
 	}
@@ -107,20 +114,26 @@ func (s *SocketServer) Listen() error {
 		return err
 	}
 
+	if s.activeConns == nil {
+		s.activeConns = make(map[*trackingConnection]struct{})
+	}
 	s.listener = ln
+	s.state = serverListening
 	return nil
 }
 
 // -----------------------------------------------------------------------------
 
-// Accept accepts a new connection and performs the handshake if defined.
+// Accept accepts a new connection, registers it atomically against shutdown,
+// and performs the configured handshake and cryptographic identity binding.
 func (s *SocketServer) Accept() (interfaces.TransportConnection, error) {
 	for {
-		s.mu.RLock()
+		s.mu.Lock()
 		ln := s.listener
-		s.mu.RUnlock()
+		listening := s.state == serverListening && ln != nil
+		s.mu.Unlock()
 
-		if ln == nil {
+		if !listening {
 			return nil, errors.New("server not listening")
 		}
 
@@ -130,138 +143,131 @@ func (s *SocketServer) Accept() (interfaces.TransportConnection, error) {
 			return nil, err
 		}
 
-		// 1a. Track connection for synchronous shutdown
-		s.mu.RLock()
-		if s.listener == nil {
-			s.mu.RUnlock()
-			_ = conn.Close()
-			return nil, errors.New("server closed")
-		}
-		s.wg.Add(1)
-		s.mu.RUnlock()
-
+		// 1a. Atomically verify server state, increment WaitGroup, and register active connection
 		tracker := &trackingConnection{
 			TransportConnection: conn,
 		}
 		tracker.onClose = func() {
-			s.connMu.Lock()
+			s.mu.Lock()
 			delete(s.activeConns, tracker)
-			s.connMu.Unlock()
+			s.mu.Unlock()
 			s.wg.Done()
 		}
-		s.connMu.Lock()
+
+		s.mu.Lock()
+		if s.state != serverListening || s.listener == nil {
+			s.mu.Unlock()
+			_ = conn.Close()
+			return nil, net.ErrClosed
+		}
+		cfg := s.Config
+		s.wg.Add(1)
 		if s.activeConns == nil {
 			s.activeConns = make(map[*trackingConnection]struct{})
 		}
 		s.activeConns[tracker] = struct{}{}
-		s.connMu.Unlock()
+		s.mu.Unlock()
 
 		conn = tracker
 
-		// 1b. Resolve Pre-Handshake vs. Post-Handshake Timeouts
-		s.mu.RLock()
-		cfgDeadline := s.Config.Deadline
-		cfgDisableTimeout := s.Config.DisableTimeout
-		cfgHeartbeat := s.Config.HeartbeatInterval
-		cfgHandshakeTimeout := s.Config.HandshakeTimeout
-		s.mu.RUnlock()
-
-		handshakeTimeout := time.Duration(s.Profile.GetConnectTimeout()) * time.Millisecond
-		if cfgHandshakeTimeout > 0 {
-			handshakeTimeout = cfgHandshakeTimeout
-		}
-
-		idleTimeout := handshakeTimeout
-		if cfgDisableTimeout || cfgDeadline < 0 {
-			idleTimeout = 0
-		} else if cfgDeadline > 0 {
-			idleTimeout = cfgDeadline
-		}
+		// 1b. Resolve Pre-Handshake, Post-Handshake, and Heartbeat policy via single canonical resolver
+		transport := s.Profile.GetTransport()
+		addr := s.Profile.GetAddress()
+		isLocalBind := transport == interfaces.TransportShm || utils.GetMachineDetector().IsLocalAddress(addr)
+		resolved := models.ResolveRuntimeConfig(
+			string(transport),
+			"server",
+			s.Profile.GetConnectTimeout(),
+			isLocalBind,
+			models.IsDockerRuntime(),
+			cfg,
+		)
 
 		// 1c. Apply Reliability Layer if requested (UDP only)
-		if s.Config.Reliable && s.Profile.GetTransport() == interfaces.TransportUDP {
+		if cfg.Reliable && transport == interfaces.TransportUDP {
 			conn = NewReliableConnection(conn)
 		}
 
-		// 2. Encapsulation / Handshake Logic
+		// 2. Encapsulation / Handshake Logic & Cryptographic Peer Verification
 		var peerName string
-		// Case A: UDP + Hello (Stateless Envelope)
-		if s.Profile.GetTransport() == interfaces.TransportUDP &&
-			s.Profile.GetProtocol() == interfaces.ProtocolHello {
-
-			_ = conn.SetIdleTimeout(idleTimeout)
-			// Wrap connection to handle Per-Packet Decapsulation
-			config := models.SocketConfig{} // Server doesn't usually use config for receiving, but wrapper needs it struct
-			conn = NewEnvelopedConnection(conn, s.Profile, config)
-
+		if transport == interfaces.TransportUDP && s.Profile.GetProtocol() == interfaces.ProtocolHello {
+			if cfg.RequireVerifiedIdentity {
+				_ = conn.Close()
+				return nil, errors.New("inbound peer rejected: verified mTLS service identity required")
+			}
+			_ = conn.SetIdleTimeout(resolved.IdleTimeout)
+			conn = NewEnvelopedConnection(conn, s.Profile, models.SocketConfig{})
 		} else if s.Profile.GetProtocol() != "" && s.Profile.GetProtocol() != interfaces.ProtocolNone {
-			// Case B: Connection-Oriented (TCP/TLS/SHM) + Hello
 			// Enforce strict HandshakeTimeout during WaitInitiation to prevent Slow-Loris stalls.
-			_ = conn.SetIdleTimeout(handshakeTimeout)
+			_ = conn.SetIdleTimeout(resolved.HandshakeTimeout)
 
 			proto := protocols.NewHelloProtocol()
 			helloMsg, err := proto.WaitInitiation(conn)
 			if err != nil {
 				_ = conn.Close()
 				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-					// Client closed connection before handshake (e.g. TCP health check, port scan, probe)
 					s.Logger.Debug(fmt.Sprintf("Inbound client disconnected before handshake: %v", err))
 					continue
 				}
-				// Protocol decoding, timeout, or schema validation failure from an active client
 				s.Logger.Warning(fmt.Sprintf("Inbound client handshake failed: %v", err))
 				return nil, fmt.Errorf("inbound client handshake failed: %w", err)
 			}
 
 			// Handshake succeeded: upgrade connection to the post-handshake runtime idleTimeout.
-			_ = conn.SetIdleTimeout(idleTimeout)
+			_ = conn.SetIdleTimeout(resolved.IdleTimeout)
 
 			if helloMsg != nil {
 				peerName, _ = helloMsg.FromName()
 			}
 
-			// Cryptographically bind HelloMsg.FromName to verified mTLS peer certificate identity (CN / SPIFFE URI SAN).
-			if tcpSock := extractFramedTCPSocket(conn); tcpSock != nil && tcpSock.IsTLS && len(tcpSock.VerifiedPeerNames) > 0 {
-				if !utils.MatchesVerifiedIdentity(peerName, tcpSock.VerifiedPeerNames) {
-					_ = conn.Close()
-					s.Logger.Warning(fmt.Sprintf("Inbound client mTLS identity mismatch: HelloMsg %q does not match verified certificate %v", peerName, tcpSock.VerifiedPeerNames))
-					return nil, fmt.Errorf("inbound client mTLS identity mismatch: HelloMsg %q does not match verified certificate %v", peerName, tcpSock.VerifiedPeerNames)
+			remoteAddrStr := ""
+			isLocalPeer := transport == interfaces.TransportShm
+			if ra := conn.RemoteAddr(); ra != nil {
+				remoteAddrStr = ra.String()
+				if !isLocalPeer {
+					isLocalPeer = utils.GetMachineDetector().IsLocalAddress(remoteAddrStr)
 				}
 			}
 
-			// Wrap with identity
-			conn = NewHandshakeConnection(conn, helloMsg)
+			verification := models.PeerVerification{
+				Level:       models.PeerAuthClaimed,
+				ClaimedName: peerName,
+				IsLocal:     isLocalPeer,
+			}
+
+			// Fail-closed cryptographic binding of HelloMsg.FromName to verified mTLS peer cert identity.
+			if tcpSock := extractFramedTCPSocket(conn); tcpSock != nil && tcpSock.IsTLS {
+				verification.IsTLS = true
+				verification.VerifiedNames = append([]string(nil), tcpSock.VerifiedPeerNames...)
+				if tcpSock.ClientCertRequired || len(tcpSock.VerifiedPeerNames) > 0 {
+					if len(tcpSock.VerifiedPeerNames) == 0 || !utils.MatchesVerifiedIdentity(peerName, tcpSock.VerifiedPeerNames) {
+						_ = conn.Close()
+						s.Logger.Warning(fmt.Sprintf("Inbound client mTLS identity mismatch: HelloMsg %q does not match verified certificate %v", peerName, tcpSock.VerifiedPeerNames))
+						return nil, fmt.Errorf("inbound client mTLS identity mismatch: HelloMsg %q does not match verified certificate %v", peerName, tcpSock.VerifiedPeerNames)
+					}
+					verification.Level = models.PeerAuthServiceAuthenticated
+				}
+			}
+
+			if cfg.RequireVerifiedIdentity && !verification.IsAuthenticated() {
+				_ = conn.Close()
+				s.Logger.Warning(fmt.Sprintf("Inbound client rejected: verified mTLS service identity required (claimed=%q level=%s)", peerName, verification.Level.String()))
+				return nil, fmt.Errorf("inbound peer rejected: verified mTLS service identity required (level=%s)", verification.Level.String())
+			}
+
+			conn = NewVerifiedHandshakeConnection(conn, helloMsg, verification)
 		} else {
-			_ = conn.SetIdleTimeout(idleTimeout)
+			if cfg.RequireVerifiedIdentity {
+				_ = conn.Close()
+				return nil, errors.New("inbound peer rejected: verified mTLS service identity required")
+			}
+			_ = conn.SetIdleTimeout(resolved.IdleTimeout)
 		}
 
 		// 3. Server Heartbeat Policy & Safety Ratio
-		// Servers do NOT spawn outbound heartbeat tickers unless explicitly requested (> 0),
-		// preventing traffic storms and buffer stalls on unidirectional client streams.
-		heartbeatInterval := cfgHeartbeat
-		if heartbeatInterval <= 0 || idleTimeout == 0 {
-			heartbeatInterval = 0
-		} else if idleTimeout > 0 && heartbeatInterval < idleTimeout && float64(heartbeatInterval)*2.5 > float64(idleTimeout) {
-			// If user provided an unsafe heartbeat (too close to deadline), adjust it
-			newHeartbeat := time.Duration(float64(idleTimeout) / 2.5)
+		if resolved.AdjustedUnsafeHeartbeat {
 			s.Logger.Warning(fmt.Sprintf("User HeartbeatInterval (%v) is too close to IdleTimeout (%v). Adjusting to safety ratio: %v",
-				heartbeatInterval, idleTimeout, newHeartbeat))
-			heartbeatInterval = newHeartbeat
-		}
-
-		// Threshold Check (Network: 300ms, Local: 150ms, SHM: 50ms)
-		threshold := 300 * time.Millisecond // Default (Networking)
-		addr := s.Profile.GetAddress()
-		isLocal := utils.GetMachineDetector().IsLocalAddress(addr) || strings.Contains(addr, "localhost")
-		isShm := s.Profile.GetTransport() == interfaces.TransportShm
-
-		transportName := "networking"
-		if isShm {
-			threshold = 50 * time.Millisecond
-			transportName = "shared memory"
-		} else if isLocal {
-			threshold = 150 * time.Millisecond
-			transportName = "local"
+				resolved.RequestedHeartbeat, resolved.IdleTimeout, resolved.HeartbeatInterval))
 		}
 
 		profileName := ""
@@ -269,20 +275,26 @@ func (s *SocketServer) Accept() (interfaces.TransportConnection, error) {
 			profileName = s.Profile.GetName()
 		}
 
-		// UDP connections on the server are transient single-datagram handles; do not spawn heartbeat tickers for UDP.
-		if s.Profile.GetTransport() == interfaces.TransportUDP {
-			trackedUDP := WrapConnectionWithTelemetry(conn, "server", string(s.Profile.GetTransport()), profileName, peerName, s.Profile.GetAddress(), "")
+		// UDP connections on the server are transient demultiplexed handles; do not spawn heartbeat tickers for UDP.
+		if transport == interfaces.TransportUDP {
+			trackedUDP := WrapConnectionWithTelemetry(conn, "server", string(transport), profileName, peerName, addr, "")
 			tracker.setOuter(trackedUDP)
 			return trackedUDP, nil
 		}
 
-		if heartbeatInterval > 0 && idleTimeout > 0 && idleTimeout < threshold {
-			s.Logger.Info(fmt.Sprintf("Heartbeat disabled: IdleTimeout (%v) is below the threshold for %s transport.", idleTimeout, transportName))
-			heartbeatInterval = 0
+		if cfg.HeartbeatInterval > 0 && resolved.IdleTimeout > 0 && resolved.IdleTimeout < resolved.MinHeartbeatThreshold {
+			transportName := "networking"
+			if transport == interfaces.TransportShm {
+				transportName = "shared memory"
+			} else if isLocalBind {
+				transportName = "local"
+			}
+			s.Logger.Info(fmt.Sprintf("Heartbeat disabled: IdleTimeout (%v) is below the threshold for %s transport.", resolved.IdleTimeout, transportName))
 		}
 
-		hbConn := NewHeartbeatConnection(conn, heartbeatInterval)
-		trackedConn := WrapConnectionWithTelemetry(hbConn, "server", string(s.Profile.GetTransport()), profileName, peerName, s.Profile.GetAddress(), "")
+		hbConn := NewHeartbeatConnection(conn, resolved.HeartbeatInterval)
+		hbConn.setMinThreshold(resolved.MinHeartbeatThreshold)
+		trackedConn := WrapConnectionWithTelemetry(hbConn, "server", string(transport), profileName, peerName, addr, "")
 		tracker.setOuter(trackedConn)
 		return trackedConn, nil
 	}
@@ -292,10 +304,10 @@ func (s *SocketServer) Accept() (interfaces.TransportConnection, error) {
 
 // GetAddr returns the listener's network address, if the server is listening.
 func (s *SocketServer) GetAddr() (string, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	if s.listener == nil {
+	if s.state != serverListening || s.listener == nil {
 		return "", errors.New("server not listening")
 	}
 	addr := s.listener.Addr()
@@ -307,56 +319,84 @@ func (s *SocketServer) GetAddr() (string, error) {
 
 // -----------------------------------------------------------------------------
 
-// Close stops the server and waits for active connections to finish within Config.Deadline.
-// If connections remain open after the drain timeout, they are force-closed to prevent shutdown hangs.
+// Close stops accepting new connections, closes the listener, drains active connections up to
+// Config.ShutdownTimeout (default 5s), force-closes any remaining streams, and marks server idle.
 func (s *SocketServer) Close() error {
 	s.mu.Lock()
-	ln := s.listener
-	s.listener = nil
-	drainTimeout := s.Config.Deadline
-	s.mu.Unlock()
-
-	if ln == nil {
+	switch s.state {
+	case serverIdle:
+		s.mu.Unlock()
 		return nil
-	}
-
-	err := ln.Close()
-
-	waitDone := make(chan struct{})
-	go func() {
-		s.wg.Wait()
-		close(waitDone)
-	}()
-
-	if drainTimeout <= 0 || drainTimeout > 5*time.Second {
-		drainTimeout = 5 * time.Second
-	}
-
-	select {
-	case <-waitDone:
-		// Clean graceful shutdown completed within deadline
-	case <-time.After(drainTimeout):
-		// Drain timeout reached: force-close any remaining active connections
-		s.connMu.Lock()
-		conns := make([]*trackingConnection, 0, len(s.activeConns))
-		for c := range s.activeConns {
-			conns = append(conns, c)
+	case serverClosing:
+		waitCh := s.closeDone
+		s.mu.Unlock()
+		if waitCh != nil {
+			<-waitCh
 		}
-		s.connMu.Unlock()
+		return nil
+	default:
+		// serverListening -> serverClosing
+		s.state = serverClosing
+		ln := s.listener
+		s.listener = nil
+		cfg := s.Config
+		closeDone := make(chan struct{})
+		s.closeDone = closeDone
+		s.mu.Unlock()
 
-		for _, c := range conns {
-			_ = c.closeOuter()
+		resolved := models.ResolveRuntimeConfig("", "server", 0, true, false, cfg)
+		drainTimeout := resolved.ShutdownTimeout
+
+		var err error
+		if ln != nil {
+			err = ln.Close()
 		}
 
-		// Wait briefly for wg to drain now that connections are closed
-		select {
-		case <-waitDone:
-		case <-time.After(1 * time.Second):
-			// Failsafe
-		}
-	}
+		waitDone := make(chan struct{})
+		go func() {
+			s.wg.Wait()
+			close(waitDone)
+		}()
 
-	return err
+		forceCloseRemaining := func() {
+			s.mu.Lock()
+			conns := make([]*trackingConnection, 0, len(s.activeConns))
+			for c := range s.activeConns {
+				conns = append(conns, c)
+			}
+			s.mu.Unlock()
+
+			for _, c := range conns {
+				_ = c.closeOuter()
+			}
+
+			failsafe := time.NewTimer(1 * time.Second)
+			defer failsafe.Stop()
+			select {
+			case <-waitDone:
+			case <-failsafe.C:
+			}
+		}
+
+		if drainTimeout <= 0 {
+			forceCloseRemaining()
+		} else {
+			timer := time.NewTimer(drainTimeout)
+			select {
+			case <-waitDone:
+				timer.Stop()
+			case <-timer.C:
+				forceCloseRemaining()
+			}
+		}
+
+		s.mu.Lock()
+		s.state = serverIdle
+		s.closeDone = nil
+		s.mu.Unlock()
+		close(closeDone)
+		return err
+	}
 }
 
 // trackingConnection wraps a TransportConnection to signal when it's closed.
@@ -366,6 +406,13 @@ type trackingConnection struct {
 	outerConn interfaces.TransportConnection
 	onClose   func()
 	once      sync.Once
+}
+
+func (c *trackingConnection) ReadMessageBounded(maxBytes int) ([]byte, error) {
+	if bounded, ok := c.TransportConnection.(interfaces.BoundedMessageReader); ok {
+		return bounded.ReadMessageBounded(maxBytes)
+	}
+	return c.TransportConnection.ReadMessage()
 }
 
 func (c *trackingConnection) setOuter(outer interfaces.TransportConnection) {

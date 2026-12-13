@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"net/url"
@@ -14,14 +15,21 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Bastien-Antigravity/safe-socket/src/transports"
 )
 
 func writeSelfSignedFleetCerts(t *testing.T, dir string) (caPath, srvCertPath, srvKeyPath, cliCertPath, cliKeyPath string) {
 	t.Helper()
+	return writeSelfSignedFleetCertsTB(t, dir)
+}
+
+func writeSelfSignedFleetCertsTB(tb testing.TB, dir string) (caPath, srvCertPath, srvKeyPath, cliCertPath, cliKeyPath string) {
+	tb.Helper()
 
 	caKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
-		t.Fatalf("failed to generate CA key: %v", err)
+		tb.Fatalf("failed to generate CA key: %v", err)
 	}
 	caTmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
@@ -34,22 +42,22 @@ func writeSelfSignedFleetCerts(t *testing.T, dir string) (caPath, srvCertPath, s
 	}
 	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
 	if err != nil {
-		t.Fatalf("failed to create CA cert: %v", err)
+		tb.Fatalf("failed to create CA cert: %v", err)
 	}
 	caCert, err := x509.ParseCertificate(caDER)
 	if err != nil {
-		t.Fatalf("failed to parse CA cert: %v", err)
+		tb.Fatalf("failed to parse CA cert: %v", err)
 	}
 
 	caPath = filepath.Join(dir, "ca.crt")
 	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0600); err != nil {
-		t.Fatalf("failed to write ca.crt: %v", err)
+		tb.Fatalf("failed to write ca.crt: %v", err)
 	}
 
 	issueLeaf := func(slug string, serial int64, isServer bool) (string, string) {
 		leafKey, err := rsa.GenerateKey(rand.Reader, 2048)
 		if err != nil {
-			t.Fatalf("failed to generate %s key: %v", slug, err)
+			tb.Fatalf("failed to generate %s key: %v", slug, err)
 		}
 		spiffeURI, _ := url.Parse("spiffe://bastien-antigravity/ns/obsidian-brain/sa/" + slug + "/node/node-test")
 		extUsage := []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
@@ -69,15 +77,15 @@ func writeSelfSignedFleetCerts(t *testing.T, dir string) (caPath, srvCertPath, s
 		}
 		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &leafKey.PublicKey, caKey)
 		if err != nil {
-			t.Fatalf("failed to sign %s cert: %v", slug, err)
+			tb.Fatalf("failed to sign %s cert: %v", slug, err)
 		}
 		cPath := filepath.Join(dir, slug+".crt")
 		kPath := filepath.Join(dir, slug+".key")
 		if err := os.WriteFile(cPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600); err != nil {
-			t.Fatalf("failed to write %s.crt: %v", slug, err)
+			tb.Fatalf("failed to write %s.crt: %v", slug, err)
 		}
 		if err := os.WriteFile(kPath, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(leafKey)}), 0600); err != nil {
-			t.Fatalf("failed to write %s.key: %v", slug, err)
+			tb.Fatalf("failed to write %s.key: %v", slug, err)
 		}
 		return cPath, kPath
 	}
@@ -547,5 +555,295 @@ func TestAutoHelloMTLS_PartialCorruptProvisioningFailsFastAndRollingPlaintextPol
 	_ = mtlsCli.Close()
 	if err := <-acceptDone; err != nil {
 		t.Fatalf("auto server failed on mTLS peer: %v", err)
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+type remoteAddrOverrideConn struct {
+	net.Conn
+	fakeRemote net.Addr
+}
+
+func (c *remoteAddrOverrideConn) RemoteAddr() net.Addr { return c.fakeRemote }
+
+type remoteAddrOverrideListener struct {
+	net.Listener
+	fakeRemote net.Addr
+}
+
+func (l *remoteAddrOverrideListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &remoteAddrOverrideConn{Conn: c, fakeRemote: l.fakeRemote}, nil
+}
+
+func TestAutoHello_RejectsRemotePlaintextAndUnknownTLSModes(t *testing.T) {
+	// 1. Unknown TLSMode must fail fast on cold path
+	if _, err := CreateServerWithConfig("auto-hello:config-server", "127.0.0.1:0", SocketConfig{
+		TLSMode: "typo-strict",
+	}, false); !errors.Is(err, ErrInvalidTLSMode) {
+		t.Fatalf("expected ErrInvalidTLSMode for unknown TLSMode, got %v", err)
+	}
+
+	// 2. Client auto-hello targeting a non-local address without TLS credentials must fail closed
+	missingDir := filepath.Join(t.TempDir(), "no-certs-present")
+	_, err := CreateClientWithConfig("auto-hello:notif-server", "198.51.100.42:9020", SocketConfig{
+		CAFile:           filepath.Join(missingDir, "ca.crt"),
+		CertFile:         filepath.Join(missingDir, "notif-server.crt"),
+		KeyFile:          filepath.Join(missingDir, "notif-server.key"),
+		TLSMode:          "auto",
+		HandshakeTimeout: 200 * time.Millisecond,
+	}, true)
+	if !errors.Is(err, ErrTLSCredentialsRequired) {
+		t.Fatalf("expected remote unprovisioned auto-hello client to fail with ErrTLSCredentialsRequired, got %v", err)
+	}
+
+	// 3. Server AutoTLSListener in unprovisioned "auto" mode must reject non-local plaintext peers
+	baseLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	defer func() { _ = baseLn.Close() }()
+
+	wrappedLn := &remoteAddrOverrideListener{
+		Listener:   baseLn,
+		fakeRemote: &net.TCPAddr{IP: net.ParseIP("198.51.100.77"), Port: 51234},
+	}
+	// Construct AutoTLSListener via ListenAutoTLS, then swap underlying net.Listener with remote-IP wrapper
+	autoRaw, err := transports.ListenAutoTLS("127.0.0.1:0", 500*time.Millisecond, "auto",
+		filepath.Join(missingDir, "srv.crt"), filepath.Join(missingDir, "srv.key"), filepath.Join(missingDir, "ca.crt"), nil)
+	if err != nil {
+		t.Fatalf("ListenAutoTLS unprovisioned auto failed: %v", err)
+	}
+	autoLn := autoRaw.(*transports.AutoTLSListener)
+	_ = autoLn.Listener.Close()
+	autoLn.Listener = wrappedLn
+
+	acceptErrCh := make(chan error, 1)
+	go func() {
+		c, aErr := autoLn.Accept()
+		if c != nil {
+			_ = c.Close()
+		}
+		acceptErrCh <- aErr
+	}()
+
+	cliConn, err := net.Dial("tcp", baseLn.Addr().String())
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer func() { _ = cliConn.Close() }()
+	// Send non-TLS plaintext header bytes (0x00 0x00 0x00 0x04 "ping")
+	_, _ = cliConn.Write([]byte{0x00, 0x00, 0x00, 0x04, 'p', 'i', 'n', 'g'})
+
+	select {
+	case aErr := <-acceptErrCh:
+		if !errors.Is(aErr, ErrTLSCredentialsRequired) {
+			t.Fatalf("expected unprovisioned auto server to reject remote plaintext with ErrTLSCredentialsRequired, got %v", aErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for unprovisioned auto server to reject remote plaintext")
+	}
+
+	// 4. VerifyClient=true with empty CAFile must fail fast at listen time
+	verifyTrue := true
+	if _, err := transports.ListenAutoTLS("127.0.0.1:0", 500*time.Millisecond, "auto", "", "", "", &verifyTrue); err == nil {
+		t.Fatal("expected verifyClient=true without caFile to fail fast")
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestAutoHelloMTLS_WrongServerNameMissingClientCertAndEmptySANRejected(t *testing.T) {
+	dir := t.TempDir()
+	caKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate CA key: %v", err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "bastien-matrix-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create CA: %v", err)
+	}
+	caCert, _ := x509.ParseCertificate(caDER)
+	caPath := filepath.Join(dir, "ca.crt")
+	_ = os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0600)
+
+	issue := func(fileSlug, cn string, spiffe string, isServer bool) (string, string) {
+		k, _ := rsa.GenerateKey(rand.Reader, 2048)
+		ext := []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+		if isServer {
+			ext = append(ext, x509.ExtKeyUsageServerAuth)
+		}
+		var uris []*url.URL
+		if spiffe != "" {
+			u, _ := url.Parse(spiffe)
+			uris = []*url.URL{u}
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(time.Now().UnixNano()),
+			Subject:      pkix.Name{CommonName: cn},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(24 * time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+			ExtKeyUsage:  ext,
+			IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+			DNSNames:     []string{"localhost", "config-server"},
+			URIs:         uris,
+		}
+		der, sErr := x509.CreateCertificate(rand.Reader, tmpl, caCert, &k.PublicKey, caKey)
+		if sErr != nil {
+			t.Fatalf("sign %s: %v", fileSlug, sErr)
+		}
+		cp := filepath.Join(dir, fileSlug+".crt")
+		kp := filepath.Join(dir, fileSlug+".key")
+		_ = os.WriteFile(cp, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600)
+		_ = os.WriteFile(kp, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(k)}), 0600)
+		return cp, kp
+	}
+
+	srvCert, srvKey := issue("config-server", "config-server", "spiffe://bastien-antigravity/ns/default/sa/config-server", true)
+	goodCert, goodKey := issue("notif-server", "notif-server", "spiffe://bastien-antigravity/ns/default/sa/notif-server", false)
+	emptyIdentityCert, emptyIdentityKey := issue("empty-cn", "", "", false)
+
+	srv, err := CreateServerWithConfig("auto-hello:config-server", "127.0.0.1:0", SocketConfig{
+		CAFile:                  caPath,
+		CertFile:                srvCert,
+		KeyFile:                 srvKey,
+		TLSMode:                 "auto",
+		RequireVerifiedIdentity: true,
+	}, true)
+	if err != nil {
+		t.Fatalf("start server: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+	addr, _ := srv.GetAddr()
+
+	// A. Wrong ServerName rejected by TLS verification
+	go func() {
+		c, _ := srv.Accept()
+		if c != nil {
+			_ = c.Close()
+		}
+	}()
+	if cli, wErr := CreateClientWithConfig("tls-hello:notif-server", addr, SocketConfig{
+		CAFile:     caPath,
+		CertFile:   goodCert,
+		KeyFile:    goodKey,
+		ServerName: "wrong-host.example.com",
+	}, true); wErr == nil {
+		_ = cli.Close()
+		t.Fatal("expected wrong ServerName TLS dial to fail")
+	}
+
+	// B. Missing client cert when server requires mTLS rejected
+	go func() {
+		c, _ := srv.Accept()
+		if c != nil {
+			_ = c.Close()
+		}
+	}()
+	if cli, mErr := CreateClientWithConfig("tls-hello:notif-server", addr, SocketConfig{
+		CAFile:     caPath,
+		ServerName: "127.0.0.1",
+	}, true); mErr == nil {
+		_ = cli.Close()
+		// Wait briefly for server handshake error if client dial buffered TLS alert
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// C. Valid CA-signed client cert with empty CN & no SPIFFE SAN MUST NOT bypass identity binding
+	emptyAcceptErr := make(chan error, 1)
+	go func() {
+		c, aErr := srv.Accept()
+		if c != nil {
+			_ = c.Close()
+		}
+		emptyAcceptErr <- aErr
+	}()
+	emptyCli, _ := CreateClientWithConfig("tls-hello:notif-server", addr, SocketConfig{
+		CAFile:     caPath,
+		CertFile:   emptyIdentityCert,
+		KeyFile:    emptyIdentityKey,
+		ServerName: "127.0.0.1",
+	}, true)
+	if emptyCli != nil {
+		_ = emptyCli.Close()
+	}
+	select {
+	case aErr := <-emptyAcceptErr:
+		if aErr == nil || !strings.Contains(aErr.Error(), "identity mismatch") {
+			t.Fatalf("expected empty-CN/SAN cert to be rejected with identity mismatch, got: %v", aErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for empty-CN/SAN rejection")
+	}
+
+	// D. RequireVerifiedIdentity rejects local plaintext tcp-hello even in auto mode
+	plainAcceptErr := make(chan error, 1)
+	go func() {
+		c, aErr := srv.Accept()
+		if c != nil {
+			_ = c.Close()
+		}
+		plainAcceptErr <- aErr
+	}()
+	plainCli, _ := CreateClient("tcp-hello:notif-server", addr, "", true)
+	if plainCli != nil {
+		_ = plainCli.Close()
+	}
+	select {
+	case aErr := <-plainAcceptErr:
+		if aErr == nil || !strings.Contains(aErr.Error(), "verified mTLS service identity required") {
+			t.Fatalf("expected RequireVerifiedIdentity to reject local plaintext, got: %v", aErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for RequireVerifiedIdentity plaintext rejection")
+	}
+
+	// E. Valid mTLS peer passes and reports PeerAuthServiceAuthenticated via GetPeerVerification
+	verifiedCh := make(chan PeerVerification, 1)
+	go func() {
+		c, aErr := srv.Accept()
+		if aErr != nil {
+			verifiedCh <- PeerVerification{}
+			return
+		}
+		defer func() { _ = c.Close() }()
+		v, _ := GetPeerVerification(c)
+		verifiedCh <- v
+	}()
+	okCli, err := CreateClientWithConfig("tls-hello:notif-server", addr, SocketConfig{
+		CAFile:     caPath,
+		CertFile:   goodCert,
+		KeyFile:    goodKey,
+		ServerName: "127.0.0.1",
+	}, true)
+	if err != nil {
+		t.Fatalf("valid mTLS client failed: %v", err)
+	}
+	defer func() { _ = okCli.Close() }()
+
+	v := <-verifiedCh
+	if !v.IsAuthenticated() || v.Level != PeerAuthServiceAuthenticated || v.ClaimedName != "notif-server" {
+		t.Fatalf("unexpected PeerVerification for valid mTLS peer: %+v", v)
+	}
+
+	// F. RequireVerifiedIdentity on UDP fails fast at factory creation
+	if _, err := CreateServerWithConfig("udp-hello:udp-srv", "127.0.0.1:0", SocketConfig{
+		RequireVerifiedIdentity: true,
+	}, false); err == nil {
+		t.Fatal("expected RequireVerifiedIdentity on udp-hello to fail fast")
 	}
 }

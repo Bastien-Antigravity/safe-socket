@@ -41,6 +41,8 @@ type UdpSocket struct {
 	onClose             func()
 	readDeadlineNs      atomic.Int64
 	writeDeadlineNs     atomic.Int64
+	lastActivityNs      atomic.Int64
+	droppedPackets      atomic.Uint64
 	mu                  sync.Mutex
 }
 
@@ -76,11 +78,17 @@ func NewTransientUdpSocket(conn *net.UDPConn, addr *net.UDPAddr, data []byte, ti
 	} else if data != nil {
 		s.recvChan <- data
 	}
+	s.lastActivityNs.Store(time.Now().UnixNano())
 	if timeout > 0 {
 		s.readDeadlineNs.Store(time.Now().Add(timeout).UnixNano())
 		s.writeDeadlineNs.Store(time.Now().Add(timeout).UnixNano())
 	}
 	return s
+}
+
+// DroppedPackets returns the count of oldest packets dropped due to per-session queue saturation.
+func (s *UdpSocket) DroppedPackets() uint64 {
+	return s.droppedPackets.Load()
 }
 
 func (s *UdpSocket) enqueuePacket(pkt []byte) {
@@ -92,18 +100,21 @@ func (s *UdpSocket) enqueuePacket(pkt []byte) {
 		return
 	default:
 	}
+	s.lastActivityNs.Store(time.Now().UnixNano())
 	s.refreshReadDeadline()
 	select {
 	case s.recvChan <- pkt:
 	default:
-		// Drop oldest buffered packet on burst saturation to keep newest telemetry fresh
+		// Drop oldest buffered packet on burst saturation and expose overflow counter
 		select {
 		case <-s.recvChan:
+			s.droppedPackets.Add(1)
 		default:
 		}
 		select {
 		case s.recvChan <- pkt:
 		default:
+			s.droppedPackets.Add(1)
 		}
 	}
 }
@@ -188,6 +199,7 @@ func (s *UdpSocket) Write(p []byte) (n int, err error) {
 			return 0, net.ErrClosed
 		default:
 		}
+		s.lastActivityNs.Store(time.Now().UnixNano())
 		return s.Conn.WriteToUDP(p, s.TransientRemoteAddr)
 	}
 
@@ -210,6 +222,7 @@ func (s *UdpSocket) readSessionPacket() ([]byte, error) {
 	// Drain any already-buffered packet before evaluating read deadline expiration.
 	select {
 	case pkt := <-s.recvChan:
+		s.lastActivityNs.Store(time.Now().UnixNano())
 		s.refreshReadDeadline()
 		return pkt, nil
 	default:
@@ -219,6 +232,7 @@ func (s *UdpSocket) readSessionPacket() ([]byte, error) {
 	if rdNs == 0 {
 		select {
 		case pkt := <-s.recvChan:
+			s.lastActivityNs.Store(time.Now().UnixNano())
 			s.refreshReadDeadline()
 			return pkt, nil
 		case <-s.sessionClosed:
@@ -235,6 +249,7 @@ func (s *UdpSocket) readSessionPacket() ([]byte, error) {
 
 	select {
 	case pkt := <-s.recvChan:
+		s.lastActivityNs.Store(time.Now().UnixNano())
 		s.refreshReadDeadline()
 		return pkt, nil
 	case <-s.sessionClosed:

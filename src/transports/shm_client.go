@@ -25,10 +25,22 @@ import (
 
 // -----------------------------------------------------------------------------
 
-// ConnectShm opens the file and memory maps it.
-// If the file is smaller than TotalSize, it is grown.
+// ConnectShm opens the SHM backing file with default 0600 permissions and attaches exclusively.
 func ConnectShm(path string, timeout time.Duration) (interfaces.TransportConnection, error) {
-	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0666)
+	return ConnectShmWithPerm(path, timeout, DefaultShmFileMode)
+}
+
+// -----------------------------------------------------------------------------
+
+// ConnectShmWithPerm opens the SHM backing file using perm (default 0600), claims exclusive
+// client ownership via atomic CAS (rejecting concurrent active clients with ErrShmBusy while
+// safely reclaiming crashed zombie PIDs), increments SessionGen, and resets the ring cursors.
+func ConnectShmWithPerm(path string, timeout time.Duration, perm os.FileMode) (interfaces.TransportConnection, error) {
+	if perm == 0 {
+		perm = DefaultShmFileMode
+	}
+
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, perm)
 	if err != nil {
 		return nil, err
 	}
@@ -39,7 +51,10 @@ func ConnectShm(path string, timeout time.Duration) (interfaces.TransportConnect
 		return nil, err
 	}
 
-	// Grow file if needed
+	// Grow file if needed and enforce restrictive permissions on freshly created files
+	if info.Size() == 0 {
+		_ = file.Chmod(perm)
+	}
 	if info.Size() < int64(TotalSize) {
 		if err := file.Truncate(int64(TotalSize)); err != nil {
 			_ = file.Close()
@@ -56,15 +71,38 @@ func ConnectShm(path string, timeout time.Duration) (interfaces.TransportConnect
 
 	t := NewShmTransport(file, m, "client", timeout)
 
-	// Reset ring offsets before advertising presence so reconnects start with clean rings
+	// Exclusive atomic claim: reject concurrent live clients; reclaim stale zombie PIDs safely.
+	curStatus := atomic.LoadUint64(t.ClientStatus)
+	if curStatus == StatusConnected || curStatus == StatusConnecting {
+		existingPID := uint64(0)
+		if t.MyPID != nil {
+			existingPID = atomic.LoadUint64(t.MyPID)
+		}
+		if existingPID != 0 && isProcessAlive(existingPID) {
+			_ = m.Unmap()
+			_ = file.Close()
+			return nil, ErrShmBusy
+		}
+	}
+
+	if !atomic.CompareAndSwapUint64(t.ClientStatus, curStatus, StatusConnecting) {
+		_ = m.Unmap()
+		_ = file.Close()
+		return nil, ErrShmBusy
+	}
+
+	// Exclusive owner of StatusConnecting: bump generation and reset ring offsets before advertising Connected.
+	if t.MyPID != nil {
+		atomic.StoreUint64(t.MyPID, uint64(os.Getpid()))
+	}
+	gen := atomic.AddUint64(t.SessionGen, 1)
+	t.expectedGen = gen
+
 	atomic.StoreUint64(t.ProduceHead, 0)
 	atomic.StoreUint64(t.ProduceTail, 0)
 	atomic.StoreUint64(t.ConsumeHead, 0)
 	atomic.StoreUint64(t.ConsumeTail, 0)
 	atomic.StoreUint64(t.MyActivity, uint64(time.Now().UnixNano()))
-	if t.MyPID != nil {
-		atomic.StoreUint64(t.MyPID, uint64(os.Getpid()))
-	}
 
 	// Signal presence to listener
 	atomic.StoreUint64(t.ClientStatus, StatusConnected)

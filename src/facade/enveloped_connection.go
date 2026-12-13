@@ -37,10 +37,12 @@ type EnvelopedConnection struct {
 	Config  models.SocketConfig
 	Proto   *protocols.HelloProtocol // Casted for access to Encapsulate/Decapsulate
 
-	// LastIdentity holds the identity of the sender of the last packet read.
-	// This allows UDP users to inspect who sent the data.
-	mu           sync.RWMutex
-	LastIdentity *schemas.HelloMsg
+	// LastIdentity holds the lazily materialized identity of the last packet sender.
+	mu              sync.RWMutex
+	LastIdentity    *schemas.HelloMsg
+	lastSenderID    string
+	hasSenderID     bool
+	cachedForSender string
 }
 
 // -----------------------------------------------------------------------------
@@ -57,7 +59,7 @@ func NewEnvelopedConnection(conn interfaces.TransportConnection, p interfaces.So
 // -----------------------------------------------------------------------------
 
 func (e *EnvelopedConnection) Write(p []byte) (n int, err error) {
-	// 1. Encapsulate Data into HelloMsg
+	// 1. Encapsulate Data into PacketEnvelope
 	wrappedData, err := e.Proto.Encapsulate(p, e.Profile, e.Config)
 	if err != nil {
 		return 0, err
@@ -82,15 +84,15 @@ func (e *EnvelopedConnection) Read(p []byte) (n int, err error) {
 		return 0, err
 	}
 
-	// 2. Decapsulate
-	payload, identity, err := e.Proto.Decapsulate(rawBuf)
+	// 2. Decapsulate without per-packet synthetic Cap'n Proto HelloMsg allocation
+	payload, senderID, err := e.Proto.DecapsulateSender(rawBuf)
 	if err != nil {
 		return 0, err
 	}
 
-	// Store the identity for inspection
 	e.mu.Lock()
-	e.LastIdentity = identity
+	e.lastSenderID = senderID
+	e.hasSenderID = true
 	e.mu.Unlock()
 
 	// 3. Copy Payload to user buffer
@@ -112,15 +114,15 @@ func (e *EnvelopedConnection) ReadMessage() ([]byte, error) {
 		return nil, err
 	}
 
-	// 2. Decapsulate
-	payload, identity, err := e.Proto.Decapsulate(rawBuf)
+	// 2. Decapsulate without per-packet synthetic Cap'n Proto HelloMsg allocation
+	payload, senderID, err := e.Proto.DecapsulateSender(rawBuf)
 	if err != nil {
 		return nil, err
 	}
 
-	// Store the identity for inspection
 	e.mu.Lock()
-	e.LastIdentity = identity
+	e.lastSenderID = senderID
+	e.hasSenderID = true
 	e.mu.Unlock()
 
 	return payload, nil
@@ -128,11 +130,48 @@ func (e *EnvelopedConnection) ReadMessage() ([]byte, error) {
 
 // -----------------------------------------------------------------------------
 
-// GetLastIdentity returns the sender identity of the last decapsulated packet in a thread-safe manner.
-func (e *EnvelopedConnection) GetLastIdentity() *schemas.HelloMsg {
+// LastSenderID returns the claimed UDP sender identifier of the most recently received packet.
+func (e *EnvelopedConnection) LastSenderID() string {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return e.LastIdentity
+	if e.hasSenderID {
+		return e.lastSenderID
+	}
+	if e.LastIdentity != nil {
+		name, _ := e.LastIdentity.FromName()
+		return name
+	}
+	return ""
+}
+
+// -----------------------------------------------------------------------------
+
+// GetLastIdentity returns the sender identity of the last decapsulated packet in a thread-safe manner,
+// lazily materializing and caching the minimal Cap'n Proto HelloMsg only when requested.
+func (e *EnvelopedConnection) GetLastIdentity() *schemas.HelloMsg {
+	e.mu.RLock()
+	if !e.hasSenderID {
+		id := e.LastIdentity
+		e.mu.RUnlock()
+		return id
+	}
+	if e.LastIdentity != nil && e.cachedForSender == e.lastSenderID {
+		id := e.LastIdentity
+		e.mu.RUnlock()
+		return id
+	}
+	sender := e.lastSenderID
+	e.mu.RUnlock()
+
+	built := protocols.BuildHelloMsgFromSender(sender)
+	e.mu.Lock()
+	if e.lastSenderID == sender {
+		e.LastIdentity = built
+		e.cachedForSender = sender
+	}
+	id := e.LastIdentity
+	e.mu.Unlock()
+	return id
 }
 
 func (e *EnvelopedConnection) Close() error {

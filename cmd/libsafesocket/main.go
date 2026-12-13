@@ -20,6 +20,14 @@ package main
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef SAFE_SOCKET_ABI_VERSION
+#define SAFE_SOCKET_ABI_VERSION 1
+#endif
+
+#ifndef SAFE_SOCKET_MAX_PAYLOAD
+#define SAFE_SOCKET_MAX_PAYLOAD (64 * 1024 * 1024)
+#endif
+
 #ifndef HELPERS_H
 #define HELPERS_H
 
@@ -38,11 +46,13 @@ void free_socket_error(char* ptr);
 import "C"
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"unsafe"
 
 	"github.com/Bastien-Antigravity/safe-socket/src/cgo_bridge"
+	"github.com/Bastien-Antigravity/safe-socket/src/transports"
 )
 
 func main() {}
@@ -57,9 +67,38 @@ func setError(err error) {
 	}
 }
 
+func validateCBuffer(ptr *C.uchar, length C.int) error {
+	if length < 0 || int64(length) > int64(transports.MaxPayloadSize) {
+		return fmt.Errorf("invalid buffer length: %d", int(length))
+	}
+	if length > 0 && ptr == nil {
+		return errors.New("nil buffer pointer with non-zero length")
+	}
+	return nil
+}
+
+func optionalGoString(ptr *C.char) string {
+	if ptr == nil {
+		return ""
+	}
+	return cgo_bridge.SanitizeString(C.GoString(ptr))
+}
+
+//export SafeSocket_GetABIVersion
+func SafeSocket_GetABIVersion() int32 {
+	return 1
+}
+
 //export SafeSocket_FreeString
 func SafeSocket_FreeString(ptr *C.char) {
 	C.free_socket_error(ptr)
+}
+
+//export SafeSocket_FreeBuffer
+func SafeSocket_FreeBuffer(ptr *C.uchar) {
+	if ptr != nil {
+		C.free(unsafe.Pointer(ptr))
+	}
 }
 
 //export SafeSocket_GetSocketError
@@ -72,9 +111,14 @@ func SafeSocket_Create(profileName, address, publicIP, socketType *C.char, autoC
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
+	if profileName == nil || address == nil || socketType == nil {
+		setError(errors.New("profileName, address, and socketType must be non-null"))
+		return -1
+	}
+
 	pName := cgo_bridge.SanitizeString(C.GoString(profileName))
 	addr := cgo_bridge.SanitizeString(C.GoString(address))
-	pIP := cgo_bridge.SanitizeString(C.GoString(publicIP))
+	pIP := optionalGoString(publicIP)
 	sType := cgo_bridge.SanitizeString(C.GoString(socketType))
 	auto := autoConnect != 0
 
@@ -88,9 +132,14 @@ func SafeSocket_CreateExtended(profileName, address, publicIP, socketType *C.cha
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
+	if profileName == nil || address == nil || socketType == nil {
+		setError(errors.New("profileName, address, and socketType must be non-null"))
+		return -1
+	}
+
 	pName := cgo_bridge.SanitizeString(C.GoString(profileName))
 	addr := cgo_bridge.SanitizeString(C.GoString(address))
-	pIP := cgo_bridge.SanitizeString(C.GoString(publicIP))
+	pIP := optionalGoString(publicIP)
 	sType := cgo_bridge.SanitizeString(C.GoString(socketType))
 	auto := autoConnect != 0
 
@@ -134,7 +183,17 @@ func SafeSocket_Send(handle int32, data *C.uchar, length C.int) int32 {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	buf := C.GoBytes(unsafe.Pointer(data), length)
+	if err := validateCBuffer(data, length); err != nil {
+		setError(err)
+		return -1
+	}
+
+	var buf []byte
+	if length > 0 {
+		buf = C.GoBytes(unsafe.Pointer(data), length)
+	} else {
+		buf = []byte{}
+	}
 	n, err := cgo_bridge.Send(handle, buf)
 	setError(err)
 	return n
@@ -144,6 +203,11 @@ func SafeSocket_Send(handle int32, data *C.uchar, length C.int) int32 {
 func SafeSocket_Receive(handle int32, buffer *C.uchar, maxLength C.int) int32 {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
+
+	if err := validateCBuffer(buffer, maxLength); err != nil {
+		setError(err)
+		return -1
+	}
 
 	data, err := cgo_bridge.Receive(handle, int(maxLength))
 	setError(err)
@@ -159,6 +223,37 @@ func SafeSocket_Receive(handle int32, buffer *C.uchar, maxLength C.int) int32 {
 	if len(data) > 0 {
 		C.memmove(unsafe.Pointer(buffer), unsafe.Pointer(&data[0]), C.size_t(len(data)))
 	}
+	return int32(len(data))
+}
+
+//export SafeSocket_ReceiveAlloc
+func SafeSocket_ReceiveAlloc(handle int32, outBuffer **C.uchar) int32 {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	if outBuffer == nil {
+		setError(errors.New("outBuffer pointer must be non-null"))
+		return -1
+	}
+	*outBuffer = nil
+
+	data, err := cgo_bridge.ReceiveAlloc(handle)
+	setError(err)
+	if err != nil {
+		return -1
+	}
+
+	if len(data) == 0 {
+		return 0
+	}
+
+	cBuf := C.malloc(C.size_t(len(data)))
+	if cBuf == nil {
+		setError(errors.New("failed to allocate C receive buffer"))
+		return -1
+	}
+	C.memmove(cBuf, unsafe.Pointer(&data[0]), C.size_t(len(data)))
+	*outBuffer = (*C.uchar)(cBuf)
 	return int32(len(data))
 }
 

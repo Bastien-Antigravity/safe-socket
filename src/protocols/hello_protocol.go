@@ -138,48 +138,49 @@ func (p *HelloProtocol) Encapsulate(data []byte, profile interfaces.SocketProfil
 
 // -----------------------------------------------------------------------------
 
-// Decapsulate unwraps a PacketEnvelope and returns the payload.
-// It also reconstructs a partial HelloMsg for identity verification.
-func (p *HelloProtocol) Decapsulate(packet []byte) ([]byte, *schemas.HelloMsg, error) {
+// DecapsulateSender unwraps a PacketEnvelope and returns the payload and claimed senderID
+// without allocating a synthetic Cap'n Proto HelloMsg segment on the hot path.
+func (p *HelloProtocol) DecapsulateSender(packet []byte) ([]byte, string, error) {
 	msg, err := capnp.Unmarshal(packet)
 	if err != nil {
-		return nil, nil, err
+		return nil, "", err
 	}
 
 	envelope, err := schemas.ReadRootPacketEnvelope(msg)
 	if err != nil {
-		return nil, nil, err
+		return nil, "", err
 	}
 
 	payload, err := envelope.Payload()
 	if err != nil {
-		return nil, nil, err
+		return nil, "", err
 	}
 
 	senderID, err := envelope.SenderID()
 	if err != nil {
-		return nil, nil, err
+		return nil, "", err
 	}
 
-	// Reconstruct a temporary HelloMsg for the interface contract
-	// We only have the Name.
-	// Note: We need a new message segment to create this struct if we want to return it as a Verify-able object
-	// or we just return a nil HelloMsg with the name populated?
-	// The interface expects *schemas.HelloMsg.
+	return payload, senderID, nil
+}
 
-	// Let's create a minimal HelloMsg to satisfy the return type
+// -----------------------------------------------------------------------------
+
+// Decapsulate unwraps a PacketEnvelope and returns the payload alongside a minimal HelloMsg.
+func (p *HelloProtocol) Decapsulate(packet []byte) ([]byte, *schemas.HelloMsg, error) {
+	payload, senderID, err := p.DecapsulateSender(packet)
+	if err != nil {
+		return nil, nil, err
+	}
+	return payload, BuildHelloMsgFromSender(senderID), nil
+}
+
+// -----------------------------------------------------------------------------
+
+// BuildHelloMsgFromSender constructs a minimal Cap'n Proto HelloMsg populated with senderID.
+func BuildHelloMsgFromSender(senderID string) *schemas.HelloMsg {
 	_, metaSeg, _ := capnp.NewMessage(capnp.SingleSegment(nil))
 	helloMsg, _ := schemas.NewRootHelloMsg(metaSeg)
 	_ = helloMsg.SetFromName(senderID)
-	// Other fields are empty/default
-
-	// Ensure the underlying message stays alive if needed, but here we return the struct.
-	// Note: The struct is bound to 'metaMsg'. As long as helloMsg is used, it should be fine.
-	// However, we are returning a pointer to a struct that lives in a local segment...
-	// Wait, Cap'n Proto Go structs are value types that reference the segment.
-	// NewRootHelloMsg returns `HelloMsg` (struct), not pointer.
-	// But our signature returns `*schemas.HelloMsg`.
-	// We will take the address of the struct.
-
-	return payload, &helloMsg, nil
+	return &helloMsg
 }

@@ -26,6 +26,14 @@ extern const char *_GoStringPtr(_GoString_ s);
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef SAFE_SOCKET_ABI_VERSION
+#define SAFE_SOCKET_ABI_VERSION 1
+#endif
+
+#ifndef SAFE_SOCKET_MAX_PAYLOAD
+#define SAFE_SOCKET_MAX_PAYLOAD (64 * 1024 * 1024)
+#endif
+
 #ifndef HELPERS_H
 #define HELPERS_H
 
@@ -103,7 +111,9 @@ typedef struct { void *data; GoInt len; GoInt cap; } GoSlice;
 extern "C" {
 #endif
 
+extern GoInt32 SafeSocket_GetABIVersion(void);
 extern void SafeSocket_FreeString(char* ptr);
+extern void SafeSocket_FreeBuffer(unsigned char* ptr);
 extern char* SafeSocket_GetSocketError(void);
 extern GoInt32 SafeSocket_Create(char* profileName, char* address, char* publicIP, char* socketType, int autoConnect);
 extern GoInt32 SafeSocket_CreateExtended(char* profileName, char* address, char* publicIP, char* socketType, int handshakeTimeoutMs, int deadlineMs, int heartbeatIntervalMs, int autoConnect);
@@ -111,6 +121,7 @@ extern GoInt32 SafeSocket_Open(GoInt32 handle);
 extern GoInt32 SafeSocket_Close(GoInt32 handle);
 extern GoInt32 SafeSocket_Send(GoInt32 handle, unsigned char* data, int length);
 extern GoInt32 SafeSocket_Receive(GoInt32 handle, unsigned char* buffer, int maxLength);
+extern GoInt32 SafeSocket_ReceiveAlloc(GoInt32 handle, unsigned char** outBuffer);
 extern GoInt32 SafeSocket_Listen(GoInt32 handle);
 extern GoInt32 SafeSocket_Accept(GoInt32 handle);
 extern GoInt32 SafeSocket_SetIdleTimeout(GoInt32 handle, double seconds);

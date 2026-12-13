@@ -35,12 +35,46 @@ type ShmListener struct {
 
 // -----------------------------------------------------------------------------
 
-// ListenShm creates (or opens) the SHM file and prepares it for a client connection.
+// ListenShm creates (or opens) the SHM file with default 0600 permissions and prepares it for a client.
 func ListenShm(path string, timeout time.Duration) (interfaces.TransportListener, error) {
-	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0666)
+	return ListenShmWithPerm(path, timeout, DefaultShmFileMode)
+}
+
+// -----------------------------------------------------------------------------
+
+// ListenShmWithPerm creates (or opens) the SHM backing file with perm (default 0600),
+// refusing to clobber an active server process in another PID.
+func ListenShmWithPerm(path string, timeout time.Duration, perm os.FileMode) (interfaces.TransportListener, error) {
+	if perm == 0 {
+		perm = DefaultShmFileMode
+	}
+
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, perm)
 	if err != nil {
 		return nil, err
 	}
+
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+
+	if info.Size() >= int64(TotalSize) {
+		existingMap, mapErr := mmap.Map(file, mmap.RDWR, 0)
+		if mapErr == nil {
+			existingTransport := NewShmTransport(file, existingMap, "server", timeout)
+			srvStatus := atomic.LoadUint64(existingTransport.ServerStatus)
+			srvPID := atomic.LoadUint64(existingTransport.MyPID)
+			_ = existingMap.Unmap()
+			if srvStatus != StatusIdle && srvPID != 0 && srvPID != uint64(os.Getpid()) && isProcessAlive(srvPID) {
+				_ = file.Close()
+				return nil, ErrShmBusy
+			}
+		}
+	}
+
+	_ = file.Chmod(perm)
 
 	// Ensure file is the correct size
 	if err := file.Truncate(int64(TotalSize)); err != nil {
@@ -105,18 +139,22 @@ func (l *ShmListener) Accept() (interfaces.TransportConnection, error) {
 		}
 		status := atomic.LoadUint64(l.transport.ClientStatus)
 		if status == StatusConnected {
+			gen := atomic.LoadUint64(l.transport.SessionGen)
 			atomic.StoreUint64(l.transport.ServerStatus, StatusConnected)
 			session := l.transport.newSessionHandle(l.timeout, func() error {
 				if !l.transport.closed.Load() && !l.transport.unmapped.Load() {
 					atomic.StoreUint64(l.transport.ServerStatus, StatusListening)
-					atomic.CompareAndSwapUint64(l.transport.ClientStatus, StatusConnected, StatusIdle)
-					if l.transport.PeerPID != nil {
-						atomic.StoreUint64(l.transport.PeerPID, 0)
+					if atomic.LoadUint64(l.transport.SessionGen) == gen {
+						atomic.CompareAndSwapUint64(l.transport.ClientStatus, StatusConnected, StatusIdle)
+						if l.transport.PeerPID != nil {
+							atomic.StoreUint64(l.transport.PeerPID, 0)
+						}
 					}
 				}
 				atomic.StoreInt32(&l.acceptCount, 0)
 				return nil
 			})
+			session.expectedGen = gen
 			return session, nil
 		}
 		time.Sleep(10 * time.Millisecond)

@@ -46,7 +46,147 @@ const (
 
 	// DefaultUDPIdleTimeout bounds single-datagram UDP socket reads/writes.
 	DefaultUDPIdleTimeout = 5 * time.Second
+
+	// DefaultServerShutdownTimeout bounds graceful connection draining on SocketServer.Close.
+	DefaultServerShutdownTimeout = 5 * time.Second
+
+	// DefaultNetworkConnectTimeout is the fallback TCP/TLS dial timeout when profile timeout is 0.
+	DefaultNetworkConnectTimeout = 5 * time.Second
+
+	// MinHeartbeatThresholdNetwork disables automatic heartbeats below 300ms on network links.
+	MinHeartbeatThresholdNetwork = 300 * time.Millisecond
+	// MinHeartbeatThresholdLocal disables automatic heartbeats below 150ms on local loopback links.
+	MinHeartbeatThresholdLocal = 150 * time.Millisecond
+	// MinHeartbeatThresholdSHM disables automatic heartbeats below 50ms on shared memory links.
+	MinHeartbeatThresholdSHM = 50 * time.Millisecond
 )
+
+// -----------------------------------------------------------------------------
+
+// ResolvedSocketConfig holds the single authoritative runtime timeout and heartbeat
+// configuration derived from SocketProfile, SocketConfig, and deployment environment.
+type ResolvedSocketConfig struct {
+	ConnectTimeout          time.Duration
+	HandshakeTimeout        time.Duration
+	IdleTimeout             time.Duration
+	HeartbeatInterval       time.Duration
+	MinHeartbeatThreshold   time.Duration
+	ShutdownTimeout         time.Duration
+	DisableTimeout          bool
+	AdjustedUnsafeHeartbeat bool
+	RequestedHeartbeat      time.Duration
+}
+
+// -----------------------------------------------------------------------------
+
+// ResolveRuntimeConfig consolidates connect, handshake, idle, heartbeat, threshold, and
+// shutdown timeout rules into one pure, deterministic resolution operation shared by
+// factory, SocketClient, and SocketServer.
+func ResolveRuntimeConfig(
+	transportName string,
+	socketRole string,
+	profileConnectTimeoutMs int,
+	isLocal bool,
+	isDocker bool,
+	cfg SocketConfig,
+) ResolvedSocketConfig {
+	lowerTransport := strings.ToLower(strings.TrimSpace(transportName))
+	isServer := strings.EqualFold(strings.TrimSpace(socketRole), "server")
+	isShm := strings.HasPrefix(lowerTransport, "shm")
+	isUDP := strings.HasPrefix(lowerTransport, "udp")
+
+	connectTimeout := time.Duration(profileConnectTimeoutMs) * time.Millisecond
+	if connectTimeout <= 0 {
+		connectTimeout = DefaultNetworkConnectTimeout
+	}
+
+	handshakeTimeout := time.Duration(profileConnectTimeoutMs) * time.Millisecond
+	if cfg.HandshakeTimeout > 0 {
+		handshakeTimeout = cfg.HandshakeTimeout
+	}
+
+	var idleTimeout time.Duration
+	disableTimeout := cfg.DisableTimeout || cfg.Deadline < 0
+	if disableTimeout {
+		idleTimeout = 0
+	} else if cfg.Deadline > 0 {
+		idleTimeout = cfg.Deadline
+	} else {
+		if isServer {
+			idleTimeout = handshakeTimeout
+		} else {
+			idleTimeout = connectTimeout
+		}
+		if idleTimeout == 0 {
+			defaultDeadline, _ := ResolveHybridTimeouts(lowerTransport, socketRole, isDocker)
+			idleTimeout = defaultDeadline
+			if defaultDeadline == 0 {
+				disableTimeout = true
+			}
+		}
+	}
+
+	threshold := MinHeartbeatThresholdNetwork
+	if isShm {
+		threshold = MinHeartbeatThresholdSHM
+	} else if isLocal {
+		threshold = MinHeartbeatThresholdLocal
+	}
+
+	heartbeatInterval := cfg.HeartbeatInterval
+	requestedHB := heartbeatInterval
+	adjustedUnsafe := false
+
+	if isUDP || idleTimeout == 0 || disableTimeout {
+		heartbeatInterval = 0
+	} else if isServer {
+		if heartbeatInterval <= 0 {
+			heartbeatInterval = 0
+		} else if heartbeatInterval < idleTimeout && float64(heartbeatInterval)*2.5 > float64(idleTimeout) {
+			heartbeatInterval = time.Duration(float64(idleTimeout) / 2.5)
+			adjustedUnsafe = true
+		}
+		if heartbeatInterval > 0 && idleTimeout < threshold {
+			heartbeatInterval = 0
+		}
+	} else {
+		if heartbeatInterval < 0 {
+			heartbeatInterval = 0
+		} else if heartbeatInterval == 0 {
+			if idleTimeout < threshold {
+				heartbeatInterval = 0
+			} else {
+				heartbeatInterval = time.Duration(float64(idleTimeout) / 2.5)
+			}
+		} else if heartbeatInterval < idleTimeout && float64(heartbeatInterval)*2.5 > float64(idleTimeout) {
+			heartbeatInterval = time.Duration(float64(idleTimeout) / 2.5)
+			adjustedUnsafe = true
+		}
+	}
+
+	shutdownTimeout := cfg.ShutdownTimeout
+	if shutdownTimeout < 0 {
+		shutdownTimeout = 0
+	} else if shutdownTimeout == 0 {
+		if cfg.Deadline > 0 && cfg.Deadline < DefaultServerShutdownTimeout {
+			shutdownTimeout = cfg.Deadline
+		} else {
+			shutdownTimeout = DefaultServerShutdownTimeout
+		}
+	}
+
+	return ResolvedSocketConfig{
+		ConnectTimeout:          connectTimeout,
+		HandshakeTimeout:        handshakeTimeout,
+		IdleTimeout:             idleTimeout,
+		HeartbeatInterval:       heartbeatInterval,
+		MinHeartbeatThreshold:   threshold,
+		ShutdownTimeout:         shutdownTimeout,
+		DisableTimeout:          idleTimeout == 0,
+		AdjustedUnsafeHeartbeat: adjustedUnsafe,
+		RequestedHeartbeat:      requestedHB,
+	}
+}
 
 // -----------------------------------------------------------------------------
 
