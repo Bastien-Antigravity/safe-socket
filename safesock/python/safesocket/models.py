@@ -18,13 +18,15 @@ KEY PARAMETERS:
 - handshake_timeout_ms: Connection/handshake timeout in milliseconds.
 """
 
+from typing import Optional as typeOptional
+
 # -----------------------------------------------------------------------------------------------
 
 
 class SocketConfig:
     """
     SocketConfig mirrors the Go models.SocketConfig struct.
-    It allows full customization of responsiveness and identity.
+    It allows full customization of responsiveness, identity, and X.509 TLS/mTLS parameters.
     """
 
     Name = "SocketConfig"
@@ -35,8 +37,18 @@ class SocketConfig:
         deadline_ms: int = 0,
         heartbeat_interval_ms: int = 0,
         handshake_timeout_ms: int = 0,
+        cert_file: str = "",
+        key_file: str = "",
+        ca_file: str = "",
+        tls_mode: str = "",
+        verify_client: typeOptional[bool] = None,
     ) -> None:
         self.public_ip = public_ip
         self.deadline_ms = deadline_ms
         self.heartbeat_interval_ms = heartbeat_interval_ms
         self.handshake_timeout_ms = handshake_timeout_ms
+        self.cert_file = cert_file
+        self.key_file = key_file
+        self.ca_file = ca_file
+        self.tls_mode = tls_mode
+        self.verify_client = verify_client

@@ -47,6 +47,11 @@ pub struct SocketConfig {
     pub deadline_ms: i32,
     pub heartbeat_interval_ms: i32,
     pub handshake_timeout_ms: i32,
+    pub cert_file: String,
+    pub key_file: String,
+    pub ca_file: String,
+    pub tls_mode: String,
+    pub verify_client: Option<bool>,
 }
 
 impl Default for SocketConfig {
@@ -56,6 +61,11 @@ impl Default for SocketConfig {
             deadline_ms: 0,
             heartbeat_interval_ms: 0,
             handshake_timeout_ms: 0,
+            cert_file: "".to_string(),
+            key_file: "".to_string(),
+            ca_file: "".to_string(),
+            tls_mode: "".to_string(),
+            verify_client: None,
         }
     }
 }
@@ -73,26 +83,68 @@ impl SafeSocket {
         // do not re-load or leak duplicate Library descriptors.
         let lib = get_or_load_library(resolved_path)?;
         let config = config.unwrap_or_default();
-        
+
+        let profile_c = CString::new(profile_name)?;
+        let address_c = CString::new(address)?;
+        let public_ip_c = CString::new(config.public_ip)?;
+        let socket_type_c = CString::new(socket_type)?;
+
+        type CreateWithTLSFn = unsafe extern "C" fn(
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            *const c_char,
+            c_int,
+        ) -> i32;
+
         let handle = unsafe {
-            let func: Symbol<unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, *const c_char, c_int, c_int, c_int, c_int) -> i32> = 
-                lib.get(b"SafeSocket_CreateExtended")?;
-            
-            let profile_c = CString::new(profile_name)?;
-            let address_c = CString::new(address)?;
-            let public_ip_c = CString::new(config.public_ip)?;
-            let socket_type_c = CString::new(socket_type)?;
-            
-            func(
-                profile_c.as_ptr(),
-                address_c.as_ptr(),
-                public_ip_c.as_ptr(),
-                socket_type_c.as_ptr(),
-                config.handshake_timeout_ms,
-                config.deadline_ms,
-                config.heartbeat_interval_ms,
-                if auto_connect { 1 } else { 0 }
-            )
+            if let Ok(func) = lib.get::<CreateWithTLSFn>(b"SafeSocket_CreateWithTLS") {
+                let cert_c = CString::new(config.cert_file)?;
+                let key_c = CString::new(config.key_file)?;
+                let ca_c = CString::new(config.ca_file)?;
+                let mode_c = CString::new(config.tls_mode)?;
+                let verify_int = match config.verify_client {
+                    None => -1,
+                    Some(true) => 1,
+                    Some(false) => 0,
+                };
+                func(
+                    profile_c.as_ptr(),
+                    address_c.as_ptr(),
+                    public_ip_c.as_ptr(),
+                    cert_c.as_ptr(),
+                    key_c.as_ptr(),
+                    ca_c.as_ptr(),
+                    mode_c.as_ptr(),
+                    verify_int,
+                    config.handshake_timeout_ms,
+                    config.deadline_ms,
+                    config.heartbeat_interval_ms,
+                    socket_type_c.as_ptr(),
+                    if auto_connect { 1 } else { 0 },
+                )
+            } else {
+                let func: Symbol<unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, *const c_char, c_int, c_int, c_int, c_int) -> i32> =
+                    lib.get(b"SafeSocket_CreateExtended")?;
+                func(
+                    profile_c.as_ptr(),
+                    address_c.as_ptr(),
+                    public_ip_c.as_ptr(),
+                    socket_type_c.as_ptr(),
+                    config.handshake_timeout_ms,
+                    config.deadline_ms,
+                    config.heartbeat_interval_ms,
+                    if auto_connect { 1 } else { 0 },
+                )
+            }
         };
 
         if handle == -1 {

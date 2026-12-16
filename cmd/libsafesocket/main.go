@@ -152,6 +152,45 @@ func SafeSocket_CreateExtended(profileName, address, publicIP, socketType *C.cha
 	return handle
 }
 
+//export SafeSocket_CreateWithTLS
+func SafeSocket_CreateWithTLS(
+	profileName, address, publicIP, certFile, keyFile, caFile, tlsMode *C.char,
+	verifyClient, handshakeTimeoutMs, deadlineMs, heartbeatIntervalMs C.int,
+	socketType *C.char,
+	autoConnect C.int,
+) int32 {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	if profileName == nil || address == nil || socketType == nil {
+		setError(errors.New("profileName, address, and socketType must be non-null"))
+		return -1
+	}
+
+	pName := cgo_bridge.SanitizeString(C.GoString(profileName))
+	addr := cgo_bridge.SanitizeString(C.GoString(address))
+	pIP := optionalGoString(publicIP)
+	cFile := optionalGoString(certFile)
+	kFile := optionalGoString(keyFile)
+	ca := optionalGoString(caFile)
+	tMode := optionalGoString(tlsMode)
+	sType := cgo_bridge.SanitizeString(C.GoString(socketType))
+	auto := autoConnect != 0
+
+	handle, err := cgo_bridge.CreateWithTLS(
+		pName, addr, pIP, cFile, kFile, ca, tMode,
+		int(verifyClient), int(handshakeTimeoutMs), int(deadlineMs), int(heartbeatIntervalMs),
+		sType, auto,
+	)
+	setError(err)
+	return handle
+}
+
+//export SafeSocket_SetTelemetryEnabled
+func SafeSocket_SetTelemetryEnabled(enabled C.int) {
+	cgo_bridge.SetTelemetryEnabled(enabled != 0)
+}
+
 //export SafeSocket_Open
 func SafeSocket_Open(handle int32) int32 {
 	runtime.LockOSThread()

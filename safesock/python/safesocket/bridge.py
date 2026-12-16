@@ -82,6 +82,28 @@ lib.SafeSocket_CreateExtended.argtypes = [
 ]
 lib.SafeSocket_CreateExtended.restype = ctypesCInt32
 
+if hasattr(lib, "SafeSocket_CreateWithTLS"):
+    lib.SafeSocket_CreateWithTLS.argtypes = [
+        ctypesCCharP,
+        ctypesCCharP,
+        ctypesCCharP,
+        ctypesCCharP,
+        ctypesCCharP,
+        ctypesCCharP,
+        ctypesCCharP,
+        ctypesCInt,
+        ctypesCInt,
+        ctypesCInt,
+        ctypesCInt,
+        ctypesCCharP,
+        ctypesCInt,
+    ]
+    lib.SafeSocket_CreateWithTLS.restype = ctypesCInt32
+
+if hasattr(lib, "SafeSocket_SetTelemetryEnabled"):
+    lib.SafeSocket_SetTelemetryEnabled.argtypes = [ctypesCInt]
+    lib.SafeSocket_SetTelemetryEnabled.restype = None
+
 lib.SafeSocket_Open.argtypes = [ctypesCInt32]
 lib.SafeSocket_Open.restype = ctypesCInt32
 

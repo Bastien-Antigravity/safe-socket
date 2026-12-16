@@ -44,16 +44,34 @@ class SafeSocket:
         if config is None:
             config = SocketConfig()
 
-        self.handle = lib.SafeSocket_CreateExtended(
-            profile_name.encode("utf-8"),
-            address.encode("utf-8"),
-            config.public_ip.encode("utf-8"),
-            socket_type.encode("utf-8"),
-            config.handshake_timeout_ms,
-            config.deadline_ms,
-            config.heartbeat_interval_ms,
-            1 if auto_connect else 0,
-        )
+        if hasattr(lib, "SafeSocket_CreateWithTLS"):
+            verify_int = -1 if config.verify_client is None else (1 if config.verify_client else 0)
+            self.handle = lib.SafeSocket_CreateWithTLS(
+                profile_name.encode("utf-8"),
+                address.encode("utf-8"),
+                config.public_ip.encode("utf-8"),
+                (config.cert_file or "").encode("utf-8"),
+                (config.key_file or "").encode("utf-8"),
+                (config.ca_file or "").encode("utf-8"),
+                (config.tls_mode or "").encode("utf-8"),
+                verify_int,
+                config.handshake_timeout_ms,
+                config.deadline_ms,
+                config.heartbeat_interval_ms,
+                socket_type.encode("utf-8"),
+                1 if auto_connect else 0,
+            )
+        else:
+            self.handle = lib.SafeSocket_CreateExtended(
+                profile_name.encode("utf-8"),
+                address.encode("utf-8"),
+                config.public_ip.encode("utf-8"),
+                socket_type.encode("utf-8"),
+                config.handshake_timeout_ms,
+                config.deadline_ms,
+                config.heartbeat_interval_ms,
+                1 if auto_connect else 0,
+            )
         if self.handle == -1:
             raise SafeSocketError(f"SafeSocket (Python): Initialization failed - {get_last_error()}")
         self._closed = False

@@ -64,6 +64,47 @@ func CreateWithConfig(profileName, address, publicIP string, handshakeTimeoutMs,
 	return Register(sock), nil
 }
 
+func CreateWithTLS(
+	profileName, address, publicIP, certFile, keyFile, caFile, tlsMode string,
+	verifyClient int,
+	handshakeTimeoutMs, deadlineMs, heartbeatIntervalMs int,
+	socketType string,
+	autoConnect bool,
+) (int32, error) {
+	if handshakeTimeoutMs < 0 {
+		return -1, errors.New("invalid negative handshakeTimeoutMs")
+	}
+	var verifyPtr *bool
+	if verifyClient == 0 {
+		v := false
+		verifyPtr = &v
+	} else if verifyClient > 0 {
+		v := true
+		verifyPtr = &v
+	}
+	config := safesocket.SocketConfig{
+		PublicIP:          publicIP,
+		CertFile:          certFile,
+		KeyFile:           keyFile,
+		CAFile:            caFile,
+		TLSMode:           tlsMode,
+		VerifyClient:      verifyPtr,
+		HandshakeTimeout:  time.Duration(handshakeTimeoutMs) * time.Millisecond,
+		Deadline:          time.Duration(deadlineMs) * time.Millisecond,
+		HeartbeatInterval: time.Duration(heartbeatIntervalMs) * time.Millisecond,
+	}
+
+	sock, err := safesocket.CreateWithConfig(profileName, address, config, socketType, autoConnect)
+	if err != nil {
+		return -1, err
+	}
+	return Register(sock), nil
+}
+
+func SetTelemetryEnabled(enabled bool) {
+	safesocket.SetTelemetryEnabled(enabled)
+}
+
 func Open(handle int32) error {
 	val, ok := Get(handle)
 	if !ok {

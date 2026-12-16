@@ -38,6 +38,11 @@ struct SocketConfig {
     int deadline_ms = 0;
     int heartbeat_interval_ms = 0;
     int handshake_timeout_ms = 0;
+    std::string cert_file;
+    std::string key_file;
+    std::string ca_file;
+    std::string tls_mode;
+    int verify_client = -1;
 };
 
 class SafeSocketConnection {
@@ -114,14 +119,19 @@ public:
                bool auto_connect = false) 
         : closed_(false) {
         
-        handle_ = SafeSocket_CreateExtended(
+        handle_ = SafeSocket_CreateWithTLS(
             (char*)profile_name.c_str(),
             (char*)address.c_str(),
             (char*)config.public_ip.c_str(),
-            (char*)socket_type.c_str(),
+            (char*)config.cert_file.c_str(),
+            (char*)config.key_file.c_str(),
+            (char*)config.ca_file.c_str(),
+            (char*)config.tls_mode.c_str(),
+            config.verify_client,
             config.handshake_timeout_ms,
             config.deadline_ms,
             config.heartbeat_interval_ms,
+            (char*)socket_type.c_str(),
             auto_connect ? 1 : 0
         );
         

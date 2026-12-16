@@ -117,6 +117,8 @@ extern void SafeSocket_FreeBuffer(unsigned char* ptr);
 extern char* SafeSocket_GetSocketError(void);
 extern GoInt32 SafeSocket_Create(char* profileName, char* address, char* publicIP, char* socketType, int autoConnect);
 extern GoInt32 SafeSocket_CreateExtended(char* profileName, char* address, char* publicIP, char* socketType, int handshakeTimeoutMs, int deadlineMs, int heartbeatIntervalMs, int autoConnect);
+extern GoInt32 SafeSocket_CreateWithTLS(char* profileName, char* address, char* publicIP, char* certFile, char* keyFile, char* caFile, char* tlsMode, int verifyClient, int handshakeTimeoutMs, int deadlineMs, int heartbeatIntervalMs, char* socketType, int autoConnect);
+extern void SafeSocket_SetTelemetryEnabled(int enabled);
 extern GoInt32 SafeSocket_Open(GoInt32 handle);
 extern GoInt32 SafeSocket_Close(GoInt32 handle);
 extern GoInt32 SafeSocket_Send(GoInt32 handle, unsigned char* data, int length);
