@@ -122,6 +122,7 @@ extern void SafeSocket_SetTelemetryEnabled(int enabled);
 extern GoInt32 SafeSocket_Open(GoInt32 handle);
 extern GoInt32 SafeSocket_Close(GoInt32 handle);
 extern GoInt32 SafeSocket_Send(GoInt32 handle, unsigned char* data, int length);
+extern GoInt32 SafeSocket_SendEx(GoInt32 handle, unsigned char* data, int length, int* outWritten, int* outStatus);
 extern GoInt32 SafeSocket_Receive(GoInt32 handle, unsigned char* buffer, int maxLength);
 extern GoInt32 SafeSocket_ReceiveAlloc(GoInt32 handle, unsigned char** outBuffer);
 extern GoInt32 SafeSocket_Listen(GoInt32 handle);

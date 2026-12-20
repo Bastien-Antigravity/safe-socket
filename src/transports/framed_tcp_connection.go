@@ -37,6 +37,47 @@ const MaxPayloadSize = 64 * 1024 * 1024
 // ErrFrameTooLarge is returned when an incoming frame header exceeds MaxPayloadSize.
 var ErrFrameTooLarge = errors.New("frame payload exceeds MaxPayloadSize")
 
+// ErrDeliveryUnknown indicates that one or more wire bytes were written to the
+// underlying transport before an error occurred, making automatic replay unsafe.
+var ErrDeliveryUnknown = errors.New("DELIVERY_UNKNOWN: partial transport write; unsafe to replay")
+
+// WriteDeliveryUnknownError wraps a transport write error when >0 wire bytes
+// left the process before the failure.
+type WriteDeliveryUnknownError struct {
+	WireBytesWritten int64
+	Err              error
+}
+
+// Error returns a formatted diagnostic message including the partial wire byte count.
+func (e *WriteDeliveryUnknownError) Error() string {
+	if e.Err != nil {
+		return fmt.Sprintf("%s (%d wire bytes written): %v", ErrDeliveryUnknown.Error(), e.WireBytesWritten, e.Err)
+	}
+	return fmt.Sprintf("%s (%d wire bytes written)", ErrDeliveryUnknown.Error(), e.WireBytesWritten)
+}
+
+// Unwrap exposes the underlying transport error for errors.Is / errors.As matching.
+func (e *WriteDeliveryUnknownError) Unwrap() error {
+	return e.Err
+}
+
+// Is allows matching against ErrDeliveryUnknown via errors.Is.
+func (e *WriteDeliveryUnknownError) Is(target error) bool {
+	return target == ErrDeliveryUnknown
+}
+
+// IsDeliveryUnknown reports whether err represents a partial or uncertain transport write.
+func IsDeliveryUnknown(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrDeliveryUnknown) {
+		return true
+	}
+	var dErr *WriteDeliveryUnknownError
+	return errors.As(err, &dErr)
+}
+
 // FramedTCPSocket implements interfaces.TransportConnection.
 // It uses a 4-byte BigEndian length header for every write.
 // Concurrent Read/ReadMessage calls are serialized via readMu while concurrent
@@ -253,15 +294,21 @@ func (s *FramedTCPSocket) Write(p []byte) (n int, err error) {
 		totalWritten := 0
 		for totalWritten < len(frame) {
 			w, err := s.Conn.Write(frame[totalWritten:])
+			totalWritten += w
 			if err != nil {
 				_ = s.Conn.Close()
+				if totalWritten > 0 {
+					return 0, &WriteDeliveryUnknownError{WireBytesWritten: int64(totalWritten), Err: err}
+				}
 				return 0, err
 			}
 			if w == 0 {
 				_ = s.Conn.Close()
+				if totalWritten > 0 {
+					return 0, &WriteDeliveryUnknownError{WireBytesWritten: int64(totalWritten), Err: io.ErrShortWrite}
+				}
 				return 0, io.ErrShortWrite
 			}
-			totalWritten += w
 		}
 		return payloadLen, nil
 	}
@@ -274,10 +321,16 @@ func (s *FramedTCPSocket) Write(p []byte) (n int, err error) {
 		written, err := buffers.WriteTo(s.Conn)
 		if err != nil {
 			_ = s.Conn.Close()
+			if written > 0 {
+				return 0, &WriteDeliveryUnknownError{WireBytesWritten: written, Err: err}
+			}
 			return 0, err
 		}
 		if written != int64(4+payloadLen) {
 			_ = s.Conn.Close()
+			if written > 0 {
+				return 0, &WriteDeliveryUnknownError{WireBytesWritten: written, Err: io.ErrShortWrite}
+			}
 			return 0, io.ErrShortWrite
 		}
 		return payloadLen, nil
@@ -291,15 +344,21 @@ func (s *FramedTCPSocket) Write(p []byte) (n int, err error) {
 	totalWritten := 0
 	for totalWritten < len(frame) {
 		w, err := s.Conn.Write(frame[totalWritten:])
+		totalWritten += w
 		if err != nil {
 			_ = s.Conn.Close()
+			if totalWritten > 0 {
+				return 0, &WriteDeliveryUnknownError{WireBytesWritten: int64(totalWritten), Err: err}
+			}
 			return 0, err
 		}
 		if w == 0 {
 			_ = s.Conn.Close()
+			if totalWritten > 0 {
+				return 0, &WriteDeliveryUnknownError{WireBytesWritten: int64(totalWritten), Err: io.ErrShortWrite}
+			}
 			return 0, io.ErrShortWrite
 		}
-		totalWritten += w
 	}
 
 	return payloadLen, nil

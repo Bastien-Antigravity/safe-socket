@@ -28,9 +28,32 @@
 
 namespace safesock {
 
+enum class WriteStatus : int {
+    Ok = 0,
+    NotSent = 1,
+    DeliveryUnknown = 2,
+};
+
+struct WriteOutcome {
+    WriteStatus status = WriteStatus::NotSent;
+    int bytes_written = 0;
+    std::string error;
+};
+
 class SafeSocketError : public std::runtime_error {
 public:
     explicit SafeSocketError(const std::string& message) : std::runtime_error(message) {}
+};
+
+class DeliveryUnknownError : public SafeSocketError {
+public:
+    DeliveryUnknownError(const std::string& message, int bytes_written)
+        : SafeSocketError(message), bytes_written_(bytes_written) {}
+
+    int bytes_written() const noexcept { return bytes_written_; }
+
+private:
+    int bytes_written_;
 };
 
 struct SocketConfig {
@@ -60,10 +83,27 @@ public:
     SafeSocketConnection& operator=(const SafeSocketConnection&) = delete;
 
     void send(const std::vector<uint8_t>& data) {
-        unsigned char* ptr = data.empty() ? nullptr : const_cast<unsigned char*>(data.data());
-        if (SafeSocket_Send(handle_, ptr, static_cast<int>(data.size())) == -1) {
-            throw SafeSocketError(getLastError());
+        WriteOutcome outcome = send_with_outcome(data);
+        if (outcome.status == WriteStatus::Ok) {
+            return;
         }
+        if (outcome.status == WriteStatus::DeliveryUnknown) {
+            throw DeliveryUnknownError(outcome.error, outcome.bytes_written);
+        }
+        throw SafeSocketError(outcome.error);
+    }
+
+    WriteOutcome send_with_outcome(const std::vector<uint8_t>& data) {
+        unsigned char* ptr = data.empty() ? nullptr : const_cast<unsigned char*>(data.data());
+        int out_written = 0;
+        int out_status = static_cast<int>(WriteStatus::NotSent);
+        if (SafeSocket_SendEx(handle_, ptr, static_cast<int>(data.size()), &out_written, &out_status) == 0) {
+            return WriteOutcome{WriteStatus::Ok, out_written, ""};
+        }
+        WriteStatus st = (out_status == static_cast<int>(WriteStatus::DeliveryUnknown))
+                             ? WriteStatus::DeliveryUnknown
+                             : WriteStatus::NotSent;
+        return WriteOutcome{st, out_written, getLastError()};
     }
 
     std::vector<uint8_t> receive(int max_length = 65535) {
@@ -167,10 +207,27 @@ public:
     }
 
     void send(const std::vector<uint8_t>& data) {
-        unsigned char* ptr = data.empty() ? nullptr : const_cast<unsigned char*>(data.data());
-        if (SafeSocket_Send(handle_, ptr, static_cast<int>(data.size())) == -1) {
-            throw SafeSocketError(getLastError());
+        WriteOutcome outcome = send_with_outcome(data);
+        if (outcome.status == WriteStatus::Ok) {
+            return;
         }
+        if (outcome.status == WriteStatus::DeliveryUnknown) {
+            throw DeliveryUnknownError(outcome.error, outcome.bytes_written);
+        }
+        throw SafeSocketError(outcome.error);
+    }
+
+    WriteOutcome send_with_outcome(const std::vector<uint8_t>& data) {
+        unsigned char* ptr = data.empty() ? nullptr : const_cast<unsigned char*>(data.data());
+        int out_written = 0;
+        int out_status = static_cast<int>(WriteStatus::NotSent);
+        if (SafeSocket_SendEx(handle_, ptr, static_cast<int>(data.size()), &out_written, &out_status) == 0) {
+            return WriteOutcome{WriteStatus::Ok, out_written, ""};
+        }
+        WriteStatus st = (out_status == static_cast<int>(WriteStatus::DeliveryUnknown))
+                             ? WriteStatus::DeliveryUnknown
+                             : WriteStatus::NotSent;
+        return WriteOutcome{st, out_written, getLastError()};
     }
 
     std::vector<uint8_t> receive(int max_length = 65535) {

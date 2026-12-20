@@ -31,11 +31,20 @@ import (
 // Sentinel transport, protocol, and security errors.
 var (
 	ErrFrameTooLarge          = transports.ErrFrameTooLarge
+	ErrDeliveryUnknown        = transports.ErrDeliveryUnknown
 	ErrTLSCredentialsRequired = utils.ErrTLSCredentialsRequired
 	ErrInvalidTLSMode         = utils.ErrInvalidTLSMode
 	ErrDeliveryFailed         = facade.ErrDeliveryFailed
 	ErrShmBusy                = transports.ErrShmBusy
 )
+
+// WriteDeliveryUnknownError wraps a transport write error when >0 wire bytes were written before failure.
+type WriteDeliveryUnknownError = transports.WriteDeliveryUnknownError
+
+// IsDeliveryUnknown reports whether err indicates a partial/uncertain transport write unsafe to replay.
+func IsDeliveryUnknown(err error) bool {
+	return transports.IsDeliveryUnknown(err)
+}
 
 // Peer identity verification level aliases.
 type (

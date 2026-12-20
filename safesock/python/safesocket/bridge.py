@@ -113,6 +113,16 @@ lib.SafeSocket_Close.restype = ctypesCInt32
 lib.SafeSocket_Send.argtypes = [ctypesCInt32, ctypesPOINTER(ctypesCUbyte), ctypesCInt]
 lib.SafeSocket_Send.restype = ctypesCInt32
 
+if hasattr(lib, "SafeSocket_SendEx"):
+    lib.SafeSocket_SendEx.argtypes = [
+        ctypesCInt32,
+        ctypesPOINTER(ctypesCUbyte),
+        ctypesCInt,
+        ctypesPOINTER(ctypesCInt),
+        ctypesPOINTER(ctypesCInt),
+    ]
+    lib.SafeSocket_SendEx.restype = ctypesCInt32
+
 lib.SafeSocket_Receive.argtypes = [ctypesCInt32, ctypesPOINTER(ctypesCUbyte), ctypesCInt]
 lib.SafeSocket_Receive.restype = ctypesCInt32
 

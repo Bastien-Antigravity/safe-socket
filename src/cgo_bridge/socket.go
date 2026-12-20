@@ -18,6 +18,7 @@ package cgo_bridge
 import (
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"time"
 
@@ -138,6 +139,13 @@ func Close(handle int32) error {
 	return err
 }
 
+// Write status codes returned by SendEx and SafeSocket_SendEx C ABI.
+const (
+	WriteStatusOK              int32 = 0
+	WriteStatusNotSent         int32 = 1
+	WriteStatusDeliveryUnknown int32 = 2
+)
+
 func Send(handle int32, data []byte) (int32, error) {
 	val, ok := Get(handle)
 	if !ok {
@@ -161,6 +169,57 @@ func Send(handle int32, data []byte) (int32, error) {
 	}
 
 	return -1, errors.New("invalid handle type for Send")
+}
+
+// SendEx writes data and classifies the exact delivery outcome across the FFI boundary:
+//   - WriteStatusOK (0): entire frame accepted by the transport.
+//   - WriteStatusNotSent (1): 0 wire bytes left the process before error (safe to reconnect & retry).
+//   - WriteStatusDeliveryUnknown (2): >0 wire bytes written before error (unsafe to replay).
+func SendEx(handle int32, data []byte) (int32, int32, error) {
+	val, ok := Get(handle)
+	if !ok {
+		return 0, WriteStatusNotSent, errors.New("invalid handle")
+	}
+
+	if sock, ok := val.(interfaces.Socket); ok {
+		err := sock.Send(data)
+		if err != nil {
+			if transports.IsDeliveryUnknown(err) {
+				var dErr *transports.WriteDeliveryUnknownError
+				written := int32(0)
+				if errors.As(err, &dErr) && dErr.WireBytesWritten > 0 {
+					written = int32(dErr.WireBytesWritten)
+				}
+				return written, WriteStatusDeliveryUnknown, err
+			}
+			return 0, WriteStatusNotSent, err
+		}
+		return int32(len(data)), WriteStatusOK, nil
+	}
+
+	if conn, ok := val.(interfaces.TransportConnection); ok {
+		n, err := conn.Write(data)
+		if err != nil {
+			if transports.IsDeliveryUnknown(err) || n > 0 {
+				written := int32(n)
+				var dErr *transports.WriteDeliveryUnknownError
+				if errors.As(err, &dErr) && dErr.WireBytesWritten > 0 {
+					written = int32(dErr.WireBytesWritten)
+				}
+				return written, WriteStatusDeliveryUnknown, err
+			}
+			return 0, WriteStatusNotSent, err
+		}
+		if n < len(data) {
+			return int32(n), WriteStatusDeliveryUnknown, &transports.WriteDeliveryUnknownError{
+				WireBytesWritten: int64(n),
+				Err:              io.ErrShortWrite,
+			}
+		}
+		return int32(n), WriteStatusOK, nil
+	}
+
+	return 0, WriteStatusNotSent, errors.New("invalid handle type for Send")
 }
 
 func Receive(handle int32, maxLength int) ([]byte, error) {

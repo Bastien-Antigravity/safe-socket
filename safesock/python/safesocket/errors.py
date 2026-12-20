@@ -16,8 +16,23 @@ KEY PARAMETERS:
 
 # -----------------------------------------------------------------------------------------------
 
+WRITE_STATUS_OK = 0
+WRITE_STATUS_NOT_SENT = 1
+WRITE_STATUS_DELIVERY_UNKNOWN = 2
+
 
 class SafeSocketError(Exception):
     """Base exception for SafeSocket operations."""
 
     Name = "SafeSocketError"
+
+
+class SafeSocketDeliveryUnknownError(SafeSocketError):
+    """Raised when >0 wire bytes left the transport before a write failure (unsafe to replay)."""
+
+    Name = "SafeSocketDeliveryUnknownError"
+
+    def __init__(self, message: str, bytes_written: int = 0) -> None:
+        super().__init__(message)
+        self.bytes_written = bytes_written
+        self.status = WRITE_STATUS_DELIVERY_UNKNOWN

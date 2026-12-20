@@ -31,6 +31,28 @@ fn get_or_load_library(path: &str) -> Result<&'static Library, Box<dyn std::erro
     Ok(lib)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteStatus {
+    Ok = 0,
+    NotSent = 1,
+    DeliveryUnknown = 2,
+}
+
+#[derive(Debug, Clone)]
+pub struct SafeSocketWriteError {
+    pub status: WriteStatus,
+    pub bytes_written: usize,
+    pub message: String,
+}
+
+impl std::fmt::Display for SafeSocketWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?} ({} bytes): {}", self.status, self.bytes_written, self.message)
+    }
+}
+
+impl std::error::Error for SafeSocketWriteError {}
+
 pub struct SafeSocket {
     lib: &'static Library,
     handle: i32,
@@ -181,14 +203,56 @@ impl SafeSocket {
     }
 
     pub fn send(&self, data: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+        self.send_with_outcome(data)
+            .map(|_| ())
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
+    }
+
+    pub fn send_with_outcome(&self, data: &[u8]) -> Result<usize, SafeSocketWriteError> {
+        type SendExFn = unsafe extern "C" fn(i32, *const c_uchar, c_int, *mut c_int, *mut c_int) -> i32;
         unsafe {
-            let func: Symbol<unsafe extern "C" fn(i32, *const c_uchar, c_int) -> i32> = self.lib.get(b"SafeSocket_Send")?;
             let ptr = if data.is_empty() { std::ptr::null() } else { data.as_ptr() as *const c_uchar };
-            if func(self.handle, ptr, data.len() as c_int) == -1 {
-                return Err(self.get_last_error().into());
+            if let Ok(func) = self.lib.get::<SendExFn>(b"SafeSocket_SendEx") {
+                let mut out_written: c_int = 0;
+                let mut out_status: c_int = WriteStatus::NotSent as c_int;
+                let rc = func(self.handle, ptr, data.len() as c_int, &mut out_written, &mut out_status);
+                if rc == 0 {
+                    return Ok(out_written.max(0) as usize);
+                }
+                let status = match out_status {
+                    2 => WriteStatus::DeliveryUnknown,
+                    _ => WriteStatus::NotSent,
+                };
+                return Err(SafeSocketWriteError {
+                    status,
+                    bytes_written: out_written.max(0) as usize,
+                    message: self.get_last_error(),
+                });
             }
+            let func: Symbol<unsafe extern "C" fn(i32, *const c_uchar, c_int) -> i32> = self
+                .lib
+                .get(b"SafeSocket_Send")
+                .map_err(|e| SafeSocketWriteError {
+                    status: WriteStatus::NotSent,
+                    bytes_written: 0,
+                    message: e.to_string(),
+                })?;
+            let n = func(self.handle, ptr, data.len() as c_int);
+            if n == -1 {
+                let msg = self.get_last_error();
+                let status = if msg.contains("DELIVERY_UNKNOWN") {
+                    WriteStatus::DeliveryUnknown
+                } else {
+                    WriteStatus::NotSent
+                };
+                return Err(SafeSocketWriteError {
+                    status,
+                    bytes_written: 0,
+                    message: msg,
+                });
+            }
+            Ok(n.max(0) as usize)
         }
-        Ok(())
     }
 
     pub fn receive(&self, max_length: i32) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -266,14 +330,55 @@ impl Drop for SafeSocket {
 
 impl SafeSocketConnection {
     pub fn send(&self, data: &[u8]) -> Result<i32, Box<dyn std::error::Error>> {
+        self.send_with_outcome(data)
+            .map(|n| n as i32)
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
+    }
+
+    pub fn send_with_outcome(&self, data: &[u8]) -> Result<usize, SafeSocketWriteError> {
+        type SendExFn = unsafe extern "C" fn(i32, *const c_uchar, c_int, *mut c_int, *mut c_int) -> i32;
         unsafe {
-            let func: Symbol<unsafe extern "C" fn(i32, *const c_uchar, c_int) -> i32> = self.lib.get(b"SafeSocket_Send")?;
             let ptr = if data.is_empty() { std::ptr::null() } else { data.as_ptr() as *const c_uchar };
+            if let Ok(func) = self.lib.get::<SendExFn>(b"SafeSocket_SendEx") {
+                let mut out_written: c_int = 0;
+                let mut out_status: c_int = WriteStatus::NotSent as c_int;
+                let rc = func(self.handle, ptr, data.len() as c_int, &mut out_written, &mut out_status);
+                if rc == 0 {
+                    return Ok(out_written.max(0) as usize);
+                }
+                let status = match out_status {
+                    2 => WriteStatus::DeliveryUnknown,
+                    _ => WriteStatus::NotSent,
+                };
+                return Err(SafeSocketWriteError {
+                    status,
+                    bytes_written: out_written.max(0) as usize,
+                    message: self.get_last_error(),
+                });
+            }
+            let func: Symbol<unsafe extern "C" fn(i32, *const c_uchar, c_int) -> i32> = self
+                .lib
+                .get(b"SafeSocket_Send")
+                .map_err(|e| SafeSocketWriteError {
+                    status: WriteStatus::NotSent,
+                    bytes_written: 0,
+                    message: e.to_string(),
+                })?;
             let n = func(self.handle, ptr, data.len() as c_int);
             if n == -1 {
-                return Err(self.get_last_error().into());
+                let msg = self.get_last_error();
+                let status = if msg.contains("DELIVERY_UNKNOWN") {
+                    WriteStatus::DeliveryUnknown
+                } else {
+                    WriteStatus::NotSent
+                };
+                return Err(SafeSocketWriteError {
+                    status,
+                    bytes_written: 0,
+                    message: msg,
+                });
             }
-            Ok(n)
+            Ok(n.max(0) as usize)
         }
     }
 

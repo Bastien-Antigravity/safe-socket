@@ -530,3 +530,54 @@ func TestFramedTCP_TruncatedHeaderEOFAndPartialBodyClosesStream(t *testing.T) {
 		}
 	})
 }
+
+type zeroWriteConn struct {
+	net.Conn
+	closed bool
+}
+
+func (z *zeroWriteConn) Write(_ []byte) (int, error) {
+	return 0, errors.New("connection reset before write")
+}
+func (z *zeroWriteConn) Close() error                     { z.closed = true; return nil }
+func (z *zeroWriteConn) SetReadDeadline(time.Time) error  { return nil }
+func (z *zeroWriteConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestFramedTCP_WriteOutcomeClassification(t *testing.T) {
+	t.Run("ZeroWireBytesIsNotSent", func(t *testing.T) {
+		mock := &zeroWriteConn{}
+		sock := NewFramedTCPSocket(mock, 0)
+		n, err := sock.Write([]byte("payload"))
+		if err == nil {
+			t.Fatal("expected Write to fail on zero-byte reset")
+		}
+		if n != 0 {
+			t.Fatalf("expected 0 payload bytes, got %d", n)
+		}
+		if IsDeliveryUnknown(err) {
+			t.Fatalf("expected NOT_SENT (IsDeliveryUnknown == false) when 0 wire bytes left, got %v", err)
+		}
+		if !mock.closed {
+			t.Fatal("expected failed socket to be closed")
+		}
+	})
+
+	t.Run("PartialWireBytesIsDeliveryUnknown", func(t *testing.T) {
+		mock := &failingWriteConn{}
+		sock := NewFramedTCPSocket(mock, 0)
+		_, err := sock.Write([]byte("payload"))
+		if err == nil {
+			t.Fatal("expected Write to fail on mid-frame error")
+		}
+		if !IsDeliveryUnknown(err) {
+			t.Fatalf("expected DELIVERY_UNKNOWN (IsDeliveryUnknown == true), got %v", err)
+		}
+		var dErr *WriteDeliveryUnknownError
+		if !errors.As(err, &dErr) || dErr.WireBytesWritten != 2 {
+			t.Fatalf("expected WireBytesWritten == 2, got %+v", dErr)
+		}
+		if !mock.closed {
+			t.Fatal("expected partial-write socket to be closed")
+		}
+	})
+}

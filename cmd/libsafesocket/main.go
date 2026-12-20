@@ -238,6 +238,44 @@ func SafeSocket_Send(handle int32, data *C.uchar, length C.int) int32 {
 	return n
 }
 
+//export SafeSocket_SendEx
+func SafeSocket_SendEx(handle int32, data *C.uchar, length C.int, outWritten *C.int, outStatus *C.int) int32 {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	if outWritten != nil {
+		*outWritten = 0
+	}
+	if outStatus != nil {
+		*outStatus = C.int(cgo_bridge.WriteStatusNotSent)
+	}
+
+	if err := validateCBuffer(data, length); err != nil {
+		setError(err)
+		return -1
+	}
+
+	var buf []byte
+	if length > 0 {
+		buf = C.GoBytes(unsafe.Pointer(data), length)
+	} else {
+		buf = []byte{}
+	}
+
+	written, status, err := cgo_bridge.SendEx(handle, buf)
+	if outWritten != nil {
+		*outWritten = C.int(written)
+	}
+	if outStatus != nil {
+		*outStatus = C.int(status)
+	}
+	setError(err)
+	if err != nil {
+		return -1
+	}
+	return 0
+}
+
 //export SafeSocket_Receive
 func SafeSocket_Receive(handle int32, buffer *C.uchar, maxLength C.int) int32 {
 	runtime.LockOSThread()
