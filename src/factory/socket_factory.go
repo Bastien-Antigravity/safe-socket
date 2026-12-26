@@ -125,11 +125,8 @@ func CreateServerWithConfig(profileName, address string, config models.SocketCon
 }
 
 func prepareProfileAndConfig(profileName, address string, config models.SocketConfig, st interfaces.SocketType, socketType string) (interfaces.SocketProfile, models.SocketConfig, error) {
-	// 1. Determine Identity and Profile Key
-	profileKey := profileName
-	if parts := strings.Split(profileName, ":"); len(parts) > 1 {
-		profileKey = parts[0]
-	}
+	// 1. Determine Identity and Profile Key (zero-alloc Cut preserves colons in identity)
+	profileKey, _, _ := strings.Cut(profileName, ":")
 
 	// 2. Determine Handshake / Connect Timeout
 	timeout := int(config.HandshakeTimeout.Milliseconds())
@@ -153,7 +150,7 @@ func prepareProfileAndConfig(profileName, address string, config models.SocketCo
 			config.HeartbeatInterval = -1
 		}
 	} else if config.Deadline == 0 {
-		defaultDeadline, defaultHB := models.ResolveHybridTimeouts(profileKey, socketType, models.IsDockerRuntime())
+		defaultDeadline, defaultHB := models.ResolveHybridTimeouts(profileKey, socketType, models.ResolveIsDocker(config))
 		config.Deadline = defaultDeadline
 		if defaultDeadline == 0 {
 			config.DisableTimeout = true
@@ -188,6 +185,9 @@ func prepareProfileAndConfig(profileName, address string, config models.SocketCo
 		if tr == interfaces.TransportUDP || tr == interfaces.TransportShm || tr == interfaces.TransportFramedTCP {
 			return nil, config, fmt.Errorf("RequireVerifiedIdentity is not supported for non-TLS transport %q", tr)
 		}
+		if p.GetProtocol() != interfaces.ProtocolHello {
+			return nil, config, fmt.Errorf("RequireVerifiedIdentity requires a hello protocol profile (got %q)", p.GetProtocol())
+		}
 		if utils.NormalizeTLSMode(config.TLSMode) == "disabled" {
 			return nil, config, fmt.Errorf("RequireVerifiedIdentity cannot be combined with TLSMode=disabled")
 		}
@@ -199,12 +199,7 @@ func prepareProfileAndConfig(profileName, address string, config models.SocketCo
 func createProfile(profileName, address string, st interfaces.SocketType, timeout int, tlsMode string) (interfaces.SocketProfile, error) {
 	// 1. Support Compound Names (syntax: "profile:identity")
 	// If no colon is present, identity defaults to an internal fallback in the switch.
-	var identity string
-	profileKey := profileName
-	if parts := strings.Split(profileName, ":"); len(parts) > 1 {
-		profileKey = parts[0]
-		identity = parts[1]
-	}
+	profileKey, identity, _ := strings.Cut(profileName, ":")
 
 	switch profileKey {
 	// Intelligent auto-encryption profile:
@@ -363,10 +358,10 @@ func CreateSocket(p interfaces.SocketProfile, config models.SocketConfig, socket
 }
 
 func parseSocketType(t string) (interfaces.SocketType, error) {
-	switch t {
-	case "client", "CLIENT":
+	switch strings.ToLower(strings.TrimSpace(t)) {
+	case "client":
 		return interfaces.SocketTypeClient, nil
-	case "server", "SERVER":
+	case "server":
 		return interfaces.SocketTypeServer, nil
 	default:
 		return 0, fmt.Errorf("invalid socket type: %s (expected 'client' or 'server')", t)

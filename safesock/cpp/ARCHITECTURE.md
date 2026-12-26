@@ -1,14 +1,9 @@
 # Architecture: C++ SDK
 
-The C++ SDK is designed as a modern, header-only wrapper around the C library.
+The C++ SDK is a header-only C++14+ RAII wrapper (`SafeSocket.hpp`) over `libsafesocket` C ABI v1.
 
 ## Design Patterns
 
-- **RAII Lifecycle**: The `SafeSocket` and `SafeSocketConnection` classes manage handles using class destructors. `std::unique_ptr` is recommended for managing class instances to ensure deterministic cleanup.
-- **Exception-based Errors**: C-style return codes are converted into `SafeSocketError` (derived from `std::runtime_error`), simplifying error handling in complex application logic.
-- **Buffer Management**: Uses `std::vector<uint8_t>` for data exchange, providing a familiar and safe way to handle binary packets.
-
-## Dependencies
-
-- **C++14**: Required for `std::make_unique` and other modern primitives.
-- **libsafesocket**: The shared library must be linked at compile-time or available in the library path at runtime.
+- **Deduplicated `detail::SocketHandleBase`**: Both `SafeSocket` and `SafeSocketConnection` inherit common handle lifecycle, `send` / `send_with_outcome` (`SafeSocket_SendEx`), `receive(max_length = 0)` / `receive_alloc()`, deadline controls, and non-copyable destructor cleanup.
+- **RAII Dynamic Receive Buffers (`detail::BufferGuard`)**: Unbounded `receive(0)` / `receive_alloc()` calls `SafeSocket_ReceiveAlloc` and guarantees `SafeSocket_FreeBuffer` execution on scope exit or exception unwind, supporting frames up to 64 MB without 64 KB pre-allocation.
+- **Typed Error Hierarchy**: Translates C ABI failures into `SafeSocketError` and `DeliveryUnknownError` (carrying `bytes_written()`).

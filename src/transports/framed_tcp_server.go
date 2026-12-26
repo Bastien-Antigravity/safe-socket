@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/Bastien-Antigravity/safe-socket/src/interfaces"
+	"github.com/Bastien-Antigravity/safe-socket/src/models"
 	"github.com/Bastien-Antigravity/safe-socket/src/utils"
 )
 
@@ -30,6 +31,7 @@ import (
 type FramedTCPListener struct {
 	Listener           net.Listener
 	Timeout            time.Duration
+	keepAlivePeriod    time.Duration
 	clientCertRequired bool
 }
 
@@ -66,7 +68,11 @@ func (l *FramedTCPListener) Accept() (interfaces.TransportConnection, error) {
 	socket.VerifiedPeerNames = verifiedPeerNames
 
 	// Apply TCP Optimizations
-	_ = socket.SetKeepAlive(30 * time.Second)
+	keepAlive := l.keepAlivePeriod
+	if keepAlive <= 0 {
+		keepAlive = models.LocalTCPKeepAlivePeriod
+	}
+	_ = socket.SetKeepAlive(keepAlive)
 	_ = socket.SetNoDelay(true)
 	_ = socket.SetReadBuffer(4 * 1024 * 1024)
 	_ = socket.SetWriteBuffer(4 * 1024 * 1024)
@@ -92,18 +98,32 @@ func (l *FramedTCPListener) Addr() net.Addr {
 
 // Listen creates a new FramedTCPListener.
 func Listen(address string, timeout time.Duration) (interfaces.TransportListener, error) {
+	return ListenWithKeepAlive(address, timeout, defaultKeepAlivePeriod())
+}
+
+// ListenWithKeepAlive creates a FramedTCPListener with an explicit OS TCP keepalive period.
+func ListenWithKeepAlive(address string, timeout, keepAlivePeriod time.Duration) (interfaces.TransportListener, error) {
 	ln, err := net.Listen("tcp", address)
 	if err != nil {
 		return nil, err
 	}
+	if keepAlivePeriod <= 0 {
+		keepAlivePeriod = models.LocalTCPKeepAlivePeriod
+	}
 	return &FramedTCPListener{
-		Listener: ln,
-		Timeout:  timeout,
+		Listener:        ln,
+		Timeout:         timeout,
+		keepAlivePeriod: keepAlivePeriod,
 	}, nil
 }
 
 // ListenTLS creates a new TLS-enabled FramedTCPListener.
 func ListenTLS(address string, timeout time.Duration, certFile, keyFile, caFile string) (interfaces.TransportListener, error) {
+	return ListenTLSWithKeepAlive(address, timeout, defaultKeepAlivePeriod(), certFile, keyFile, caFile)
+}
+
+// ListenTLSWithKeepAlive creates a TLS-enabled FramedTCPListener with an explicit OS TCP keepalive period.
+func ListenTLSWithKeepAlive(address string, timeout, keepAlivePeriod time.Duration, certFile, keyFile, caFile string) (interfaces.TransportListener, error) {
 	if certFile == "" || keyFile == "" {
 		return nil, fmt.Errorf("TLS listener requires certFile and keyFile")
 	}
@@ -137,9 +157,14 @@ func ListenTLS(address string, timeout time.Duration, certFile, keyFile, caFile 
 		return nil, err
 	}
 
+	if keepAlivePeriod <= 0 {
+		keepAlivePeriod = models.LocalTCPKeepAlivePeriod
+	}
+
 	return &FramedTCPListener{
 		Listener:           ln,
 		Timeout:            timeout,
+		keepAlivePeriod:    keepAlivePeriod,
 		clientCertRequired: tlsConfig.ClientAuth == tls.RequireAndVerifyClientCert,
 	}, nil
 }

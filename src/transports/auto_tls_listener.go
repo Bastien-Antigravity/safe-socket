@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/Bastien-Antigravity/safe-socket/src/interfaces"
+	"github.com/Bastien-Antigravity/safe-socket/src/models"
 	"github.com/Bastien-Antigravity/safe-socket/src/utils"
 )
 
@@ -54,9 +55,16 @@ func (c *peekedNetConn) Read(p []byte) (int, error) {
 type AutoTLSListener struct {
 	Listener           net.Listener
 	Timeout            time.Duration
+	keepAlivePeriod    time.Duration
 	tlsMode            string
 	tlsConfig          *tls.Config
 	clientCertRequired bool
+}
+
+// IsPlaintextDegraded reports whether this AutoTLS listener is running in local-only
+// plaintext degradation because TLS credentials were not provisioned in auto mode.
+func (l *AutoTLSListener) IsPlaintextDegraded() bool {
+	return l.tlsMode != "disabled" && l.tlsConfig == nil
 }
 
 // -----------------------------------------------------------------------------
@@ -65,6 +73,23 @@ type AutoTLSListener struct {
 func ListenAutoTLS(
 	address string,
 	timeout time.Duration,
+	tlsMode string,
+	certFile, keyFile, caFile string,
+	verifyClient *bool,
+) (interfaces.TransportListener, error) {
+	keepAlive := models.LocalTCPKeepAlivePeriod
+	if models.IsDockerRuntime() {
+		keepAlive = models.DockerTCPKeepAlivePeriod
+	}
+	return ListenAutoTLSWithKeepAlive(address, timeout, keepAlive, tlsMode, certFile, keyFile, caFile, verifyClient)
+}
+
+// ListenAutoTLSWithKeepAlive binds a dual-mode SafeSocket TCP listener with an explicit
+// OS TCP keepalive period (e.g. 30s local, 15s Docker).
+func ListenAutoTLSWithKeepAlive(
+	address string,
+	timeout time.Duration,
+	keepAlivePeriod time.Duration,
 	tlsMode string,
 	certFile, keyFile, caFile string,
 	verifyClient *bool,
@@ -126,9 +151,14 @@ func ListenAutoTLS(
 		return nil, err
 	}
 
+	if keepAlivePeriod <= 0 {
+		keepAlivePeriod = models.LocalTCPKeepAlivePeriod
+	}
+
 	return &AutoTLSListener{
 		Listener:           ln,
 		Timeout:            timeout,
+		keepAlivePeriod:    keepAlivePeriod,
 		tlsMode:            mode,
 		tlsConfig:          tlsCfg,
 		clientCertRequired: tlsCfg != nil && tlsCfg.ClientAuth == tls.RequireAndVerifyClientCert,
@@ -146,7 +176,7 @@ func (l *AutoTLSListener) Accept() (interfaces.TransportConnection, error) {
 			return nil, err
 		}
 
-		applyRawTCPOptions(rawConn)
+		applyRawTCPOptions(rawConn, l.keepAlivePeriod)
 
 		peekTimeout := l.Timeout
 		if peekTimeout <= 0 || peekTimeout > 5*time.Second {
@@ -166,13 +196,12 @@ func (l *AutoTLSListener) Accept() (interfaces.TransportConnection, error) {
 		}
 		_ = rawConn.SetReadDeadline(time.Time{})
 
-		pConn := &peekedNetConn{Conn: rawConn, r: br}
-
 		if peekBytes[0] == tlsRecordHandshakeByte {
 			if l.tlsConfig == nil {
 				_ = rawConn.Close()
 				return nil, fmt.Errorf("TLS ClientHello received from %s while server TLS is unconfigured", rawConn.RemoteAddr())
 			}
+			pConn := &peekedNetConn{Conn: rawConn, r: br}
 			tlsConn := tls.Server(pConn, l.tlsConfig)
 			_ = tlsConn.SetDeadline(time.Now().Add(peekTimeout))
 			if hsErr := tlsConn.Handshake(); hsErr != nil {
@@ -199,7 +228,9 @@ func (l *AutoTLSListener) Accept() (interfaces.TransportConnection, error) {
 			return nil, fmt.Errorf("%w: unauthorized plaintext connection from non-local peer %s in mode %q", utils.ErrTLSCredentialsRequired, rawConn.RemoteAddr(), l.tlsMode)
 		}
 
-		return NewFramedTCPSocket(pConn, l.Timeout), nil
+		// Reuse rawConn (*net.TCPConn) and the single peek bufio.Reader directly so
+		// local plaintext traffic avoids double-buffering and preserves writev(2) zero-copy I/O.
+		return NewFramedTCPSocketWithReader(rawConn, br, l.Timeout), nil
 	}
 }
 
@@ -219,10 +250,13 @@ func (l *AutoTLSListener) Addr() net.Addr {
 
 // -----------------------------------------------------------------------------
 
-func applyRawTCPOptions(conn net.Conn) {
+func applyRawTCPOptions(conn net.Conn, keepAlivePeriod time.Duration) {
+	if keepAlivePeriod <= 0 {
+		keepAlivePeriod = models.LocalTCPKeepAlivePeriod
+	}
 	if tcpConn, ok := conn.(*net.TCPConn); ok {
 		_ = tcpConn.SetKeepAlive(true)
-		_ = tcpConn.SetKeepAlivePeriod(30 * time.Second)
+		_ = tcpConn.SetKeepAlivePeriod(keepAlivePeriod)
 		_ = tcpConn.SetNoDelay(true)
 		_ = tcpConn.SetReadBuffer(4 * 1024 * 1024)
 		_ = tcpConn.SetWriteBuffer(4 * 1024 * 1024)

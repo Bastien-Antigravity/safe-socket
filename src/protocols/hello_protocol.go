@@ -17,12 +17,12 @@ package protocols
 // =============================================================================
 
 import (
-	"os"
-
 	"capnproto.org/go/capnp/v3"
+
 	"github.com/Bastien-Antigravity/safe-socket/src/interfaces"
 	"github.com/Bastien-Antigravity/safe-socket/src/models"
 	"github.com/Bastien-Antigravity/safe-socket/src/schemas"
+	"github.com/Bastien-Antigravity/safe-socket/src/utils"
 )
 
 // HelloProtocol implements the "Initiate" logic.
@@ -38,7 +38,7 @@ func NewHelloProtocol() interfaces.Protocol {
 
 // Initiate executes the handshake sequence or protocol logic (Client).
 func (p *HelloProtocol) Initiate(conn interfaces.TransportConnection, profile interfaces.SocketProfile, config models.SocketConfig) error {
-	hostname, _ := os.Hostname()
+	hostname := utils.GetMachineDetector().Hostname()
 
 	// PublicIP is optional for the Hello Protocol
 	publicIP := config.PublicIP

@@ -1,72 +1,35 @@
 package interfaces
 
-import "os"
-
 // =============================================================================
 // ESSENTIAL PROCESS:
-// Defines the universal logging interface contract for safe-socket components,
-// decoupling transport, facade, and protocol logging from concrete logger backends.
+// Exposes the canonical 11-level non-owning Logger contract and zero-allocation
+// EnsureSafeLogger guard from models, decoupling safe-socket from concrete backends.
 //
 // DATA FLOW:
-// 1. Input: Diagnostic and error string messages at varying severity levels.
-// 2. Logic: Delegated to the injected ecosystem logger implementation.
-// 3. Output: Structured log records dispatched to console, file, or remote sinks.
+// 1. Input: Optional caller-supplied Logger implementation (flexible-logger, unilog, etc.).
+// 2. Logic: Re-exports models.Logger and models.NoOpLogger via Go type aliases.
+// 3. Output: Drop-in compatible interfaces.Logger contract across the fleet.
 //
 // KEY PARAMETERS:
-// - Logger: Interface defining Debug, Info, Warning, Error, Critical, and Close methods.
+// - Logger: Alias for models.Logger (11 canonical variadic log levels, no Close()).
+// - EnsureSafeLogger: Nil-safe singleton wrapper returning NoOpLogger when nil.
 // =============================================================================
 
-// -----------------------------------------------------------------------------
-// Logger is the main interface for logging
-type Logger interface {
-	// -------------------------------------------------------------------------
-	// Debug logs a message at Debug level.
-	Debug(msg string)
-
-	// -------------------------------------------------------------------------
-	// Info logs a message at Info level.
-	Info(msg string)
-
-	// -------------------------------------------------------------------------
-	// Warning logs a message at Warning level.
-	Warning(msg string)
-
-	// -------------------------------------------------------------------------
-	// Error logs a message at Error level.
-	Error(msg string)
-
-	// -------------------------------------------------------------------------
-	// Critical logs a message at Critical level.
-	Critical(msg string)
-
-	// -------------------------------------------------------------------------
-	// Close flushes any buffered logs and closes the handler.
-	Close()
-}
+import (
+	"github.com/Bastien-Antigravity/safe-socket/src/models"
+)
 
 // -----------------------------------------------------------------------------
 
-// EnsureSafeLogger returns a no-op logger if the provided one is nil,
-// preventing nil-pointer panics across safe-socket components.
-// In strict mode (STRICT_LOGGER=true), it panics immediately.
-func EnsureSafeLogger(l Logger) Logger {
-	if l == nil {
-		if os.Getenv("STRICT_LOGGER") == "true" {
-			panic("CRITICAL ARCHITECTURAL VIOLATION: Nil logger passed to safe-socket EnsureSafeLogger in strict mode.")
-		}
-		return &NoOpLogger{}
-	}
-	return l
-}
-
-// -----------------------------------------------------------------------------
+// Logger is the main 11-level non-owning interface for safe-socket logging.
+type Logger = models.Logger
 
 // NoOpLogger is a silent discard logger conforming to interfaces.Logger.
-type NoOpLogger struct{}
+type NoOpLogger = models.NoOpLogger
 
-func (n *NoOpLogger) Debug(string)    {}
-func (n *NoOpLogger) Info(string)     {}
-func (n *NoOpLogger) Warning(string)  {}
-func (n *NoOpLogger) Error(string)    {}
-func (n *NoOpLogger) Critical(string) {}
-func (n *NoOpLogger) Close()          {}
+// -----------------------------------------------------------------------------
+
+// EnsureSafeLogger returns a zero-allocation NoOpLogger singleton if l is nil.
+func EnsureSafeLogger(l Logger) Logger {
+	return models.EnsureSafeLogger(l)
+}

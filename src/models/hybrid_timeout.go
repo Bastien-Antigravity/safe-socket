@@ -36,6 +36,8 @@ const (
 	LocalTCPClientIdleTimeout = 60 * time.Second
 	// LocalTCPClientHeartbeat satisfies the 2.5x safety ratio for LocalTCPClientIdleTimeout.
 	LocalTCPClientHeartbeat = 24 * time.Second
+	// LocalTCPKeepAlivePeriod sets the OS TCP keepalive interval on native local hosts.
+	LocalTCPKeepAlivePeriod = 30 * time.Second
 
 	// DockerTCPServerIdleTimeout reaps crashed container peers rapidly across Docker bridges/overlays.
 	DockerTCPServerIdleTimeout = 3 * time.Minute
@@ -43,6 +45,8 @@ const (
 	DockerTCPClientIdleTimeout = 30 * time.Second
 	// DockerTCPClientHeartbeat satisfies the 2.5x safety ratio for DockerTCPClientIdleTimeout.
 	DockerTCPClientHeartbeat = 12 * time.Second
+	// DockerTCPKeepAlivePeriod sets the OS TCP keepalive interval inside Docker/multi-host bridges.
+	DockerTCPKeepAlivePeriod = 15 * time.Second
 
 	// DefaultUDPIdleTimeout bounds single-datagram UDP socket reads/writes.
 	DefaultUDPIdleTimeout = 5 * time.Second
@@ -71,6 +75,7 @@ type ResolvedSocketConfig struct {
 	IdleTimeout             time.Duration
 	HeartbeatInterval       time.Duration
 	MinHeartbeatThreshold   time.Duration
+	KeepAlivePeriod         time.Duration
 	ShutdownTimeout         time.Duration
 	DisableTimeout          bool
 	AdjustedUnsafeHeartbeat bool
@@ -92,7 +97,7 @@ func ResolveRuntimeConfig(
 ) ResolvedSocketConfig {
 	lowerTransport := strings.ToLower(strings.TrimSpace(transportName))
 	isServer := strings.EqualFold(strings.TrimSpace(socketRole), "server")
-	isShm := strings.HasPrefix(lowerTransport, "shm")
+	isShm := isShmTransportName(lowerTransport)
 	isUDP := strings.HasPrefix(lowerTransport, "udp")
 
 	connectTimeout := time.Duration(profileConnectTimeoutMs) * time.Millisecond
@@ -112,17 +117,19 @@ func ResolveRuntimeConfig(
 	} else if cfg.Deadline > 0 {
 		idleTimeout = cfg.Deadline
 	} else {
-		if isServer {
-			idleTimeout = handshakeTimeout
-		} else {
-			idleTimeout = connectTimeout
+		defaultDeadline, _ := ResolveHybridTimeouts(lowerTransport, socketRole, isDocker)
+		idleTimeout = defaultDeadline
+		if defaultDeadline == 0 {
+			disableTimeout = true
 		}
-		if idleTimeout == 0 {
-			defaultDeadline, _ := ResolveHybridTimeouts(lowerTransport, socketRole, isDocker)
-			idleTimeout = defaultDeadline
-			if defaultDeadline == 0 {
-				disableTimeout = true
-			}
+	}
+
+	keepAlivePeriod := time.Duration(0)
+	if !isShm && !isUDP {
+		if isDocker {
+			keepAlivePeriod = DockerTCPKeepAlivePeriod
+		} else {
+			keepAlivePeriod = LocalTCPKeepAlivePeriod
 		}
 	}
 
@@ -181,6 +188,7 @@ func ResolveRuntimeConfig(
 		IdleTimeout:             idleTimeout,
 		HeartbeatInterval:       heartbeatInterval,
 		MinHeartbeatThreshold:   threshold,
+		KeepAlivePeriod:         keepAlivePeriod,
 		ShutdownTimeout:         shutdownTimeout,
 		DisableTimeout:          idleTimeout == 0,
 		AdjustedUnsafeHeartbeat: adjustedUnsafe,
@@ -190,9 +198,26 @@ func ResolveRuntimeConfig(
 
 // -----------------------------------------------------------------------------
 
-// IsDockerRuntime detects containerized execution from DOCKER_ENV or CONTAINER environment markers.
+func isShmTransportName(lower string) bool {
+	return strings.HasPrefix(lower, "shm") || strings.Contains(lower, "sharedmemory")
+}
+
+// -----------------------------------------------------------------------------
+
+// IsDockerRuntime detects containerized execution strictly from DOCKER_ENV=true.
 func IsDockerRuntime() bool {
-	return os.Getenv("DOCKER_ENV") == "true" || os.Getenv("CONTAINER") == "true"
+	return os.Getenv("DOCKER_ENV") == "true"
+}
+
+// -----------------------------------------------------------------------------
+
+// ResolveIsDocker returns the explicit SocketConfig.IsDocker override when provided,
+// otherwise falling back to IsDockerRuntime().
+func ResolveIsDocker(cfg SocketConfig) bool {
+	if cfg.IsDocker != nil {
+		return *cfg.IsDocker
+	}
+	return IsDockerRuntime()
 }
 
 // -----------------------------------------------------------------------------
@@ -204,7 +229,7 @@ func ResolveHybridTimeouts(profileName string, socketRole string, isDocker bool)
 	isServer := strings.EqualFold(strings.TrimSpace(socketRole), "server")
 
 	// 1. Shared Memory (SHM): zero kernel TCP half-open hazard -> pure infinite wait (0 overhead)
-	if strings.HasPrefix(lowerProfile, "shm") {
+	if isShmTransportName(lowerProfile) {
 		return 0, 0
 	}
 

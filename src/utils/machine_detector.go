@@ -81,6 +81,30 @@ func (d *MachineDetector) refresh() {
 	d.lastResolved = time.Now()
 }
 
+// Hostname returns the 30s-TTL cached OS hostname without invoking os.Hostname()
+// on every handshake, refreshing automatically alongside NIC interfaces.
+func (d *MachineDetector) Hostname() string {
+	if d == nil {
+		host, _ := os.Hostname()
+		return host
+	}
+	d.mu.RLock()
+	if time.Since(d.lastResolved) > d.ttl {
+		d.mu.RUnlock()
+		d.refresh()
+		d.mu.RLock()
+	}
+	host := d.hostname
+	d.mu.RUnlock()
+	if host != "" {
+		return host
+	}
+	host, _ = os.Hostname()
+	return host
+}
+
+// -----------------------------------------------------------------------------
+
 // IsLocalAddress checks if an address ("IP:Port", "host:Port", or "IP") belongs to the local machine.
 func (d *MachineDetector) IsLocalAddress(address string) bool {
 	if d == nil {
@@ -117,13 +141,16 @@ func (d *MachineDetector) IsLocalAddress(address string) bool {
 		return true
 	}
 
-	// If hostname is provided (e.g. Docker alias, mDNS), perform DNS lookup
-	if ips, err := net.LookupIP(host); err == nil {
-		d.mu.RLock()
-		defer d.mu.RUnlock()
-		for _, ip := range ips {
-			if d.localIPs[ip.String()] {
-				return true
+	// Only perform live DNS lookup for hostnames (e.g. Docker aliases, mDNS);
+	// raw IP literals were already verified against d.localIPs above.
+	if net.ParseIP(host) == nil {
+		if ips, err := net.LookupIP(host); err == nil {
+			d.mu.RLock()
+			defer d.mu.RUnlock()
+			for _, ip := range ips {
+				if d.localIPs[ip.String()] {
+					return true
+				}
 			}
 		}
 	}

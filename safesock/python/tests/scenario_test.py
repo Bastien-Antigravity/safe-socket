@@ -155,6 +155,40 @@ class TestScenarioCustomParameters(unittestTestCase):
             srv_thread.join(timeout=2.0)
             self.assertEqual(server_errors, [])
 
+    # -------------------------------------------------------------------------------------------
+
+    def test_top_level_package_import_and_receive_alloc_large_frame(self) -> None:
+        import safesocket as top_pkg
+
+        addr = _allocate_ephemeral_addr()
+        large_payload = b"X" * 131072  # 128 KB (> 64KB legacy fixed buffer)
+        server_errors = []
+
+        with top_pkg.create("tcp-hello:py-alloc-srv", addr, socket_type="server", auto_connect=True) as server:
+            def _serve() -> None:
+                try:
+                    with server.accept() as conn:
+                        data = conn.receive()  # default max_length=0 -> SafeSocket_ReceiveAlloc
+                        if data != large_payload:
+                            server_errors.append(f"unexpected len={len(data)}")
+                            return
+                        conn.send(data)
+                except Exception as exc:
+                    server_errors.append(str(exc))
+
+            srv_thread = threadCreate(target=_serve, daemon=True)
+            srv_thread.start()
+            timeSleep(0.05)
+
+            with top_pkg.create("tcp-hello:py-alloc-cli", addr, socket_type="client", auto_connect=True) as client:
+                client.send(large_payload)
+                reply = client.receive()
+                self.assertEqual(len(reply), len(large_payload))
+                self.assertEqual(reply, large_payload)
+
+            srv_thread.join(timeout=2.0)
+            self.assertEqual(server_errors, [])
+
 
 # -----------------------------------------------------------------------------------------------
 

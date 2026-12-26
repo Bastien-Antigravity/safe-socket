@@ -9,12 +9,12 @@ package facade
 // DATA FLOW:
 // 1. Input: Target endpoint address, SocketProfile, and SocketConfig.
 // 2. Logic: Dials transport once, runs protocol handshake, decorates with heartbeat
-//    and reliability wrappers, and manages I/O. (Retries belong in conn_manager.)
+//    and telemetry wrappers only when enabled, and manages I/O. (Retries belong in conn_manager.)
 // 3. Output: Transmits and receives framed payloads across established streams.
 //
 // KEY PARAMETERS:
 // - Profile: Socket profile configuring transport type and handshake protocol.
-// - Config: Client configuration specifying timeouts, deadlines, and certificates.
+// - Config: Client configuration specifying timeouts, deadlines, logger, and certificates.
 // =============================================================================
 
 import (
@@ -63,7 +63,7 @@ func NewSocketClient(p interfaces.SocketProfile, c models.SocketConfig) *SocketC
 	return &SocketClient{
 		Profile: p,
 		Config:  c,
-		Logger:  interfaces.EnsureSafeLogger(nil),
+		Logger:  interfaces.EnsureSafeLogger(c.Logger),
 	}
 }
 
@@ -80,12 +80,13 @@ func (c *SocketClient) Open() error {
 	}
 	profile := c.Profile
 	cfg := c.Config
+	logger := interfaces.EnsureSafeLogger(c.Logger)
 	dialCtx, dialCancel := context.WithCancel(context.Background())
 	c.state = stateOpening
 	c.dialCancel = dialCancel
 	c.mu.Unlock()
 
-	conn, err := c.openTransport(dialCtx, profile, cfg)
+	conn, err := c.openTransport(dialCtx, profile, cfg, logger)
 
 	c.mu.Lock()
 	c.dialCancel = nil
@@ -120,7 +121,7 @@ func (c *SocketClient) Open() error {
 	return nil
 }
 
-func (c *SocketClient) openTransport(ctx context.Context, profile interfaces.SocketProfile, cfg models.SocketConfig) (interfaces.TransportConnection, error) {
+func (c *SocketClient) openTransport(ctx context.Context, profile interfaces.SocketProfile, cfg models.SocketConfig, logger interfaces.Logger) (interfaces.TransportConnection, error) {
 	if profile == nil {
 		return nil, errors.New("socket profile is required")
 	}
@@ -138,7 +139,7 @@ func (c *SocketClient) openTransport(ctx context.Context, profile interfaces.Soc
 		"client",
 		profile.GetConnectTimeout(),
 		isLocal,
-		models.IsDockerRuntime(),
+		models.ResolveIsDocker(cfg),
 		cfg,
 	)
 
@@ -148,7 +149,6 @@ func (c *SocketClient) openTransport(ctx context.Context, profile interfaces.Soc
 		if modeErr != nil {
 			return nil, modeErr
 		}
-		utils.ResolveDefaultTLSFiles(profileName, &cfg)
 
 		certTrimmed := strings.TrimSpace(cfg.CertFile)
 		keyTrimmed := strings.TrimSpace(cfg.KeyFile)
@@ -165,17 +165,18 @@ func (c *SocketClient) openTransport(ctx context.Context, profile interfaces.Soc
 		if missingAllCreds {
 			if cfg.IsAutoProfile && (tlsMode == "auto" || tlsMode == "remote_only") && isLocal {
 				// Same-machine unprovisioned dev fallback: plaintext permitted strictly for local peers.
-				conn, err = transports.ConnectContext(ctx, addr, resolved.ConnectTimeout)
+				logger.Debug("SocketClient [%s] local target %s using plaintext fallback (TLS certs unprovisioned in mode %q)", profileName, addr, tlsMode)
+				conn, err = transports.ConnectContextWithKeepAlive(ctx, addr, resolved.ConnectTimeout, resolved.KeepAlivePeriod)
 			} else if !isLocal && tlsMode != "disabled" {
 				return nil, fmt.Errorf("%w: target %s in mode %q", utils.ErrTLSCredentialsRequired, addr, tlsMode)
 			} else {
-				conn, err = transports.ConnectTLSContext(ctx, addr, resolved.ConnectTimeout, cfg.CertFile, cfg.KeyFile, cfg.CAFile, cfg.ServerName, cfg.InsecureSkipVerify)
+				conn, err = transports.ConnectTLSContextWithKeepAlive(ctx, addr, resolved.ConnectTimeout, resolved.KeepAlivePeriod, cfg.CertFile, cfg.KeyFile, cfg.CAFile, cfg.ServerName, cfg.InsecureSkipVerify)
 			}
 		} else {
-			conn, err = transports.ConnectTLSContext(ctx, addr, resolved.ConnectTimeout, cfg.CertFile, cfg.KeyFile, cfg.CAFile, cfg.ServerName, cfg.InsecureSkipVerify)
+			conn, err = transports.ConnectTLSContextWithKeepAlive(ctx, addr, resolved.ConnectTimeout, resolved.KeepAlivePeriod, cfg.CertFile, cfg.KeyFile, cfg.CAFile, cfg.ServerName, cfg.InsecureSkipVerify)
 		}
 	case interfaces.TransportFramedTCP:
-		conn, err = transports.ConnectContext(ctx, addr, resolved.ConnectTimeout)
+		conn, err = transports.ConnectContextWithKeepAlive(ctx, addr, resolved.ConnectTimeout, resolved.KeepAlivePeriod)
 	case interfaces.TransportShm:
 		conn, err = transports.ConnectShmWithPerm(addr, resolved.ConnectTimeout, cfg.ShmPerm)
 	case interfaces.TransportUDP:
@@ -205,15 +206,15 @@ func (c *SocketClient) openTransport(ctx context.Context, profile interfaces.Soc
 			_ = conn.Close()
 			return nil, err
 		}
+		logger.Logon("SocketClient [%s] connected to %s (transport=%s)", profileName, addr, transport)
 	}
 
 	if resolved.AdjustedUnsafeHeartbeat {
-		c.Logger.Warning(fmt.Sprintf("User HeartbeatInterval (%v) is too close to IdleTimeout (%v). Adjusting to safety ratio: %v",
-			resolved.RequestedHeartbeat, resolved.IdleTimeout, resolved.HeartbeatInterval))
+		logger.Warning("SocketClient [%s] HeartbeatInterval (%v) is too close to IdleTimeout (%v); adjusted to %v",
+			profileName, resolved.RequestedHeartbeat, resolved.IdleTimeout, resolved.HeartbeatInterval)
 	}
 
-	hbConn := NewHeartbeatConnection(conn, resolved.HeartbeatInterval)
-	hbConn.setMinThreshold(resolved.MinHeartbeatThreshold)
+	hbConn := WrapConnectionWithHeartbeat(conn, resolved.HeartbeatInterval, resolved.MinHeartbeatThreshold)
 	trackedConn := WrapConnectionWithTelemetry(
 		hbConn,
 		"client",
@@ -320,11 +321,16 @@ func (c *SocketClient) Close() error {
 		closeDone := make(chan struct{})
 		c.closeDone = closeDone
 		trPtr := c.activeTransport.Swap(nil)
+		profile := c.Profile
+		logger := interfaces.EnsureSafeLogger(c.Logger)
 		c.mu.Unlock()
 
 		var err error
 		if trPtr != nil {
 			err = (*trPtr).Close()
+			if profile != nil && profile.GetProtocol() == interfaces.ProtocolHello {
+				logger.Logout("SocketClient [%s] disconnected from %s", profile.GetName(), profile.GetAddress())
+			}
 		}
 
 		c.mu.Lock()
@@ -371,25 +377,69 @@ func (c *SocketClient) SetWriteDeadline(t time.Time) error {
 
 // -----------------------------------------------------------------------------
 
+func containsHeartbeat(conn interfaces.TransportConnection) bool {
+	for conn != nil {
+		switch w := conn.(type) {
+		case *HeartbeatConnection:
+			return true
+		case *TelemetryConnection:
+			conn = w.TransportConnection
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 // SetIdleTimeout updates the internal idle timeout and refreshes the current deadline.
+// If transitioning from infinite wait (no HeartbeatConnection wrapper) to a positive
+// idle timeout with heartbeats enabled, dynamically attaches HeartbeatConnection.
 func (c *SocketClient) SetIdleTimeout(d time.Duration) error {
 	c.mu.Lock()
 	c.Config.Deadline = d
 	c.Config.DisableTimeout = d <= 0
 	trPtr := c.activeTransport.Load()
+	if trPtr == nil || c.state != stateOpen {
+		c.mu.Unlock()
+		return nil
+	}
+
+	active := *trPtr
+	if d > 0 && c.Profile != nil && c.Config.HeartbeatInterval >= 0 && !containsHeartbeat(active) {
+		transport := c.Profile.GetTransport()
+		isLocal := transport == interfaces.TransportShm || utils.GetMachineDetector().IsLocalAddress(c.Profile.GetAddress())
+		resolved := models.ResolveRuntimeConfig(
+			string(transport),
+			"client",
+			c.Profile.GetConnectTimeout(),
+			isLocal,
+			models.ResolveIsDocker(c.Config),
+			c.Config,
+		)
+		if resolved.HeartbeatInterval > 0 {
+			if err := active.SetIdleTimeout(d); err != nil {
+				c.mu.Unlock()
+				return err
+			}
+			wrapped := WrapConnectionWithHeartbeat(active, resolved.HeartbeatInterval, resolved.MinHeartbeatThreshold)
+			c.activeTransport.Store(&wrapped)
+			c.mu.Unlock()
+			return nil
+		}
+	}
 	c.mu.Unlock()
 
-	if trPtr != nil {
-		return (*trPtr).SetIdleTimeout(d)
-	}
-	return nil
+	return active.SetIdleTimeout(d)
 }
 
 // -----------------------------------------------------------------------------
 
-// Bind logger to safe-socket
+// SetLogger binds a non-owning 11-level logger to this SocketClient.
 func (c *SocketClient) SetLogger(logger interfaces.Logger) {
+	c.mu.Lock()
 	c.Logger = interfaces.EnsureSafeLogger(logger)
+	c.Config.Logger = c.Logger
+	c.mu.Unlock()
 }
 
 // -----------------------------------------------------------------------------

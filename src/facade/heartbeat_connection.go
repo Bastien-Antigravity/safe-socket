@@ -6,9 +6,10 @@ package facade
 // keeping TCP/TLS/SHM connections alive and failing fast upon transport partition.
 //
 // DATA FLOW:
-// 1. Input: Underling TransportConnection and configured heartbeat interval.
-// 2. Logic: Runs background ticker routine to transmit empty frames, dynamically
-//    restarting ticker when idle timeouts are updated via SetIdleTimeout.
+// 1. Input: Underlying TransportConnection and configured heartbeat interval.
+// 2. Logic: Skips wrapper allocation completely when interval <= 0; when active, runs
+//    a background ticker emitting 0-byte frames and bypasses redundant outer write mutexes
+//    when the underlying transport already serializes complete frames.
 // 3. Output: Transparently proxies read/write calls while interleaving heartbeats.
 //
 // KEY PARAMETERS:
@@ -24,18 +25,58 @@ import (
 
 var emptyHeartbeatFrame = []byte{}
 
+type serializedFrameWriter interface {
+	ImplementsSerializedFrameWrite() bool
+}
+
+func hasSerializedFrameWrite(conn interfaces.TransportConnection) bool {
+	for conn != nil {
+		if sw, ok := conn.(serializedFrameWriter); ok && sw.ImplementsSerializedFrameWrite() {
+			return true
+		}
+		switch w := conn.(type) {
+		case *HandshakeConnection:
+			conn = w.TransportConnection
+		case *trackingConnection:
+			conn = w.TransportConnection
+		case *TelemetryConnection:
+			conn = w.TransportConnection
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// -----------------------------------------------------------------------------
+
+// WrapConnectionWithHeartbeat returns conn directly with zero heap allocation when
+// interval <= 0 (passive servers, SHM, UDP, or infinite-wait sockets), and wraps
+// active heartbeat links in a configured HeartbeatConnection otherwise.
+func WrapConnectionWithHeartbeat(conn interfaces.TransportConnection, interval, minThreshold time.Duration) interfaces.TransportConnection {
+	if interval <= 0 {
+		return conn
+	}
+	hb := NewHeartbeatConnection(conn, interval)
+	hb.setMinThreshold(minThreshold)
+	return hb
+}
+
+// -----------------------------------------------------------------------------
+
 // HeartbeatConnection wraps a transport and periodically sends 0-length heartbeats.
 // Close() and SetIdleTimeout() deterministically await ticker goroutine exit.
 type HeartbeatConnection struct {
 	interfaces.TransportConnection
-	stopHeartbeat chan struct{}
-	doneHeartbeat chan struct{}
-	mu            sync.Mutex
-	writeMu       sync.Mutex
-	interval      time.Duration
-	minThreshold  time.Duration
-	disabled      bool
-	closed        bool
+	stopHeartbeat   chan struct{}
+	doneHeartbeat   chan struct{}
+	mu              sync.Mutex
+	writeMu         sync.Mutex
+	interval        time.Duration
+	minThreshold    time.Duration
+	disabled        bool
+	serializedInner bool
+	closed          bool
 }
 
 // -----------------------------------------------------------------------------
@@ -45,6 +86,7 @@ func NewHeartbeatConnection(conn interfaces.TransportConnection, interval time.D
 		TransportConnection: conn,
 		interval:            interval,
 		disabled:            interval <= 0,
+		serializedInner:     hasSerializedFrameWrite(conn),
 	}
 	if interval > 0 {
 		h.stopHeartbeat = make(chan struct{})
@@ -71,7 +113,6 @@ func (h *HeartbeatConnection) start(interval time.Duration, stopChan chan struct
 	for {
 		select {
 		case <-ticker.C:
-			//nolint:staticcheck // QF1008: Explicit selector preferred for clarity and future-proofing
 			_, err := h.Write(emptyHeartbeatFrame)
 			if err != nil {
 				// FAIL-FAST: Close the connection if heartbeat fails.
@@ -87,7 +128,7 @@ func (h *HeartbeatConnection) start(interval time.Duration, stopChan chan struct
 // -----------------------------------------------------------------------------
 
 func (h *HeartbeatConnection) Write(p []byte) (n int, err error) {
-	if h.disabled {
+	if h.disabled || h.serializedInner {
 		return h.TransportConnection.Write(p)
 	}
 	h.writeMu.Lock()

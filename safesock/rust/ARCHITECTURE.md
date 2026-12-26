@@ -1,13 +1,9 @@
 # Architecture: Rust SDK
 
-The Rust SDK provides a memory-safe wrapper around the `libsafesocket` C interface.
+The Rust SDK provides a zero-overhead, memory-safe wrapper around the `libsafesocket` C ABI v1 (`libloading 0.9`).
 
 ## Design Patterns
 
-- **RAII Lifecycle**: Both `SafeSocket` and `SafeSocketConnection` implement `Drop`, calling `SafeSocket_Close` when the handle goes out of scope.
-- **Dynamic Loading & Override**: Uses `libloading` to resolve symbols dynamically at runtime, prioritizing the `LIBSAFESOCKET_PATH` environment variable when set over the caller-supplied `lib_path`.
-- **Safe FFI Boundaries**: Byte slices (`&[u8]`) pass `std::ptr::null()` when empty, negative `max_length` values fail fast before `vec!` allocation (preventing `i32 -> usize` wrap panics), and Go-side `validateCBuffer` validates pointers, lengths, and `NaN`/`Inf` timeouts.
-
-## Memory Management
-
-- **Cached Leaked Library Handle**: `get_or_load_library` caches one leaked `&'static Library` per resolved path inside an `OnceLock<Mutex<HashMap<String, &'static Library>>>` so repeated socket creations never leak duplicate descriptors while avoiding unsafe `dlclose` of the Go runtime.
+- **Once-Loaded Cached Symbol Table (`LoadedLibrary`)**: `get_or_load_library` loads each library path once into a `OnceLock<Mutex<HashMap<String, &'static LoadedLibrary>>>` and caches all resolved C ABI function pointers (`SafeSocket_CreateWithTLS`, `SafeSocket_SendEx`, `SafeSocket_ReceiveAlloc`, `SafeSocket_FreeBuffer`, etc.) — zero per-call `dlsym` overhead on hot-path `send`/`receive`.
+- **Deduplicated RAII `SocketHandle`**: Both `SafeSocket` and `SafeSocketConnection` compose `SocketHandle`, ensuring idempotent `SafeSocket_Close` on `Drop`, 3-state `send_with_outcome` (`WriteStatus::{Ok, NotSent, DeliveryUnknown}`), and panic-safe `AllocBufferGuard` cleanup on `receive_alloc()` / `receive(0)`.
+- **Safe FFI Boundaries**: Empty slices pass `std::ptr::null()`, negative `max_length` fails fast before allocation, and Go-side `validateCBuffer` enforces pointer, payload-size, and timeout bounds.

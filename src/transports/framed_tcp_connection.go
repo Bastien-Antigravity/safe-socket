@@ -100,20 +100,38 @@ type FramedTCPSocket struct {
 
 // -----------------------------------------------------------------------------
 
+// NewFramedTCPSocket wraps conn with a fresh bufio.Reader and applies idle timeout.
 func NewFramedTCPSocket(conn net.Conn, timeout time.Duration) *FramedTCPSocket {
+	return NewFramedTCPSocketWithReader(conn, nil, timeout)
+}
+
+// NewFramedTCPSocketWithReader wraps conn reusing an existing *bufio.Reader (for example,
+// after AutoTLSListener 1-byte wire peeking) so plaintext connections keep a single
+// bufio.Reader and retain their raw *net.TCPConn for zero-copy writev(2) I/O.
+func NewFramedTCPSocketWithReader(conn net.Conn, reader *bufio.Reader, timeout time.Duration) *FramedTCPSocket {
 	s := &FramedTCPSocket{
 		Conn: conn,
 	}
 	s.idleTimeoutNs.Store(int64(timeout))
 
 	if conn != nil {
-		s.reader = bufio.NewReader(conn)
+		if reader != nil {
+			s.reader = reader
+		} else {
+			s.reader = bufio.NewReader(conn)
+		}
 		_ = s.SetNoDelay(true)
 		s.refreshReadDeadline()
 		s.refreshWriteDeadline()
 	}
 
 	return s
+}
+
+// ImplementsSerializedFrameWrite reports that Write() atomically serializes complete
+// length-prefixed frames under writeMu, avoiding redundant outer write mutexes.
+func (s *FramedTCPSocket) ImplementsSerializedFrameWrite() bool {
+	return true
 }
 
 func (s *FramedTCPSocket) refreshReadDeadline() {
@@ -169,15 +187,17 @@ func (s *FramedTCPSocket) SetIdleTimeout(d time.Duration) error {
 // -----------------------------------------------------------------------------
 
 func (s *FramedTCPSocket) underlyingTCPConn() *net.TCPConn {
-	if s.Conn == nil {
-		return nil
-	}
-	if tcpConn, ok := s.Conn.(*net.TCPConn); ok {
-		return tcpConn
-	}
-	if tlsConn, ok := s.Conn.(*tls.Conn); ok {
-		if tcpConn, ok := tlsConn.NetConn().(*net.TCPConn); ok {
-			return tcpConn
+	conn := s.Conn
+	for conn != nil {
+		switch c := conn.(type) {
+		case *net.TCPConn:
+			return c
+		case *tls.Conn:
+			conn = c.NetConn()
+		case *peekedNetConn:
+			conn = c.Conn
+		default:
+			return nil
 		}
 	}
 	return nil

@@ -16,7 +16,6 @@ package transports
 // =============================================================================
 
 import (
-	"errors"
 	"net"
 	"os"
 	"sync"
@@ -34,7 +33,6 @@ type UdpSocket struct {
 
 	// Server-Side: Demultiplexed session fields
 	TransientRemoteAddr *net.UDPAddr // If set, Write() uses WriteToUDP
-	RecvBuf             []byte       // Legacy one-shot pre-read buffer
 	recvChan            chan []byte  // Demultiplexed packet queue for server sessions
 	sessionClosed       chan struct{}
 	closeOnce           sync.Once
@@ -44,6 +42,8 @@ type UdpSocket struct {
 	lastActivityNs      atomic.Int64
 	droppedPackets      atomic.Uint64
 	mu                  sync.Mutex
+	readMu              sync.Mutex
+	readScratch         []byte
 }
 
 // -----------------------------------------------------------------------------
@@ -210,15 +210,6 @@ func (s *UdpSocket) Write(p []byte) (n int, err error) {
 // -----------------------------------------------------------------------------
 
 func (s *UdpSocket) readSessionPacket() ([]byte, error) {
-	s.mu.Lock()
-	if s.RecvBuf != nil {
-		buf := s.RecvBuf
-		s.RecvBuf = nil
-		s.mu.Unlock()
-		return buf, nil
-	}
-	s.mu.Unlock()
-
 	// Drain any already-buffered packet before evaluating read deadline expiration.
 	select {
 	case pkt := <-s.recvChan:
@@ -272,12 +263,6 @@ func (s *UdpSocket) Read(p []byte) (n int, err error) {
 	}
 
 	s.refreshReadDeadline()
-	if s.RecvBuf != nil {
-		n := copy(p, s.RecvBuf)
-		s.RecvBuf = nil // consumed
-		return n, nil
-	}
-
 	if s.Conn == nil {
 		return 0, net.ErrClosed
 	}
@@ -286,35 +271,34 @@ func (s *UdpSocket) Read(p []byte) (n int, err error) {
 
 // -----------------------------------------------------------------------------
 
-// ReadMessage for UDP reads a full datagram (up to 64KB) and returns it.
+// ReadMessage for UDP reads a full datagram (up to 64KB) using a reusable per-socket
+// scratch buffer to avoid 64KB heap allocation per packet.
 func (s *UdpSocket) ReadMessage() ([]byte, error) {
 	if s.recvChan != nil {
 		return s.readSessionPacket()
 	}
 
 	s.refreshReadDeadline()
-	if s.RecvBuf != nil {
-		result := make([]byte, len(s.RecvBuf))
-		copy(result, s.RecvBuf)
-		s.RecvBuf = nil // consumed
-		return result, nil
-	}
-
 	if s.Conn == nil {
 		return nil, net.ErrClosed
 	}
 
-	tmp := make([]byte, udpMaxDatagramSize)
-	n, remoteAddr, err := s.Conn.ReadFromUDP(tmp)
+	s.readMu.Lock()
+	if len(s.readScratch) < udpMaxDatagramSize {
+		s.readScratch = make([]byte, udpMaxDatagramSize)
+	}
+	n, remoteAddr, err := s.Conn.ReadFromUDP(s.readScratch)
 	if err != nil {
+		s.readMu.Unlock()
 		return nil, err
 	}
+	result := make([]byte, n)
+	copy(result, s.readScratch[:n])
+	s.readMu.Unlock()
+
 	if remoteAddr != nil {
 		s.TransientRemoteAddr = remoteAddr
 	}
-
-	result := make([]byte, n)
-	copy(result, tmp[:n])
 	return result, nil
 }
 
@@ -332,7 +316,6 @@ func (s *UdpSocket) Close() error {
 				s.onClose()
 			}
 			s.mu.Lock()
-			s.RecvBuf = nil
 			s.Conn = nil
 			s.mu.Unlock()
 		})
@@ -421,5 +404,3 @@ func (s *UdpSocket) RemoteAddr() net.Addr {
 	}
 	return s.Conn.RemoteAddr()
 }
-
-var _ error = errors.New("")

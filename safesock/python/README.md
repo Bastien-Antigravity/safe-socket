@@ -1,10 +1,10 @@
 # SafeSocket Python SDK
 
-A type-safe, high-performance Python wrapper for the `safe-socket` ecosystem, following the standard **Python Types and Structure** mandate.
+A type-safe, high-performance Python wrapper for the `safe-socket` ecosystem following Bastien granular functional import standards.
 
 ## Installation
 
-Ensure `libsafesocket` is built and accessible. You can set the library path via environment variable if it's not in a standard location:
+Ensure `libsafesocket` is built and accessible (`safesock/libsafesocket/`, `~/.bastien/lib`, or `LIBSAFESOCKET_PATH`):
 
 ```bash
 export LIBSAFESOCKET_PATH=/path/to/safesock/libsafesocket/libsafesocket.so
@@ -13,32 +13,33 @@ export LIBSAFESOCKET_PATH=/path/to/safesock/libsafesocket/libsafesocket.so
 ## Usage
 
 ```python
-from safesocket import safesocket
+import safesocket  # or: from safesocket import safesocket
 
-# 1. Create with standard profile
-# Supports 'tcp', 'udp', 'shm', etc.
-with safesocket.create("tcp-hello", "localhost:8080", auto_connect=True) as sock:
+# 1. Create with standard profile (default receive() uses exact-size SafeSocket_ReceiveAlloc)
+with safesocket.create("tcp-hello:my-client", "127.0.0.1:8080", auto_connect=True) as sock:
     sock.send(b"Hello ecosystem")
-    response = sock.receive(1024)
+    response = sock.receive()  # max_length=0 -> dynamic ReceiveAlloc (up to 64MB)
     print(f"Received: {response}")
 
-# 2. Advanced configuration (Extended API)
+# 2. Advanced configuration with explicit TLS paths and timeouts
 config = safesocket.SocketConfig(
     handshake_timeout_ms=500,
     deadline_ms=1000,
-    heartbeat_interval_ms=5000
+    heartbeat_interval_ms=400,
+    cert_file="/path/to/client.crt",
+    key_file="/path/to/client.key",
+    ca_file="/path/to/ca.crt",
+    tls_mode="auto",
 )
 
-with safesocket.create_with_config("tcp-hello", "localhost:8080", config) as sock:
+with safesocket.create_with_config("auto-hello:my-client", "127.0.0.1:8080", config) as sock:
     sock.open()
-    sock.set_idle_timeout(10.5) # Refresh deadline on every I/O
-    # ... business logic ...
+    sock.set_idle_timeout(10.5)
+    bounded = sock.receive(4096)  # max_length > 0 -> header-bounded SafeSocket_Receive
 ```
 
 ## Testing
 
-Run the scenario tests using `pytest`:
-
 ```bash
-pytest tests/scenario_test.py
+pytest -v tests/scenario_test.py
 ```

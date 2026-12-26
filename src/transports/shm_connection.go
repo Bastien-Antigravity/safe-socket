@@ -54,7 +54,7 @@ type ShmTransport struct {
 	lastObservedPeerActivity uint64
 	readDeadline             atomic.Int64
 	writeDeadline            atomic.Int64
-	idleTimeout              time.Duration
+	idleTimeoutNs            atomic.Int64
 	closed                   atomic.Bool
 	unmapped                 *atomic.Bool
 	mmapMu                   *sync.RWMutex
@@ -127,10 +127,10 @@ func NewShmTransport(f *os.File, m mmap.MMap, role string, timeout time.Duration
 		PeerPID:                  peerPID,
 		SessionGen:               sessionGen,
 		lastObservedPeerActivity: atomic.LoadUint64(peerActivity),
-		idleTimeout:              timeout,
 		unmapped:                 &atomic.Bool{},
 		mmapMu:                   &sync.RWMutex{},
 	}
+	t.idleTimeoutNs.Store(int64(timeout))
 
 	if timeout > 0 {
 		t.readDeadline.Store(time.Now().Add(timeout).UnixNano())
@@ -161,11 +161,11 @@ func (t *ShmTransport) newSessionHandle(timeout time.Duration, onClose func() er
 		PeerPID:                  t.PeerPID,
 		SessionGen:               t.SessionGen,
 		lastObservedPeerActivity: atomic.LoadUint64(t.PeerActivity),
-		idleTimeout:              timeout,
 		unmapped:                 t.unmapped,
 		mmapMu:                   t.mmapMu,
 		onClose:                  onClose,
 	}
+	s.idleTimeoutNs.Store(int64(timeout))
 	if timeout > 0 {
 		s.readDeadline.Store(time.Now().Add(timeout).UnixNano())
 		s.writeDeadline.Store(time.Now().Add(timeout).UnixNano())
@@ -175,10 +175,16 @@ func (t *ShmTransport) newSessionHandle(timeout time.Duration, onClose func() er
 
 // -----------------------------------------------------------------------------
 
-// SetIdleTimeout updates the internal idle timeout and refreshes current deadlines.
+// ImplementsSerializedFrameWrite reports that Write() atomically serializes complete
+// length-prefixed frames under writeMu, avoiding redundant outer write mutexes.
+func (t *ShmTransport) ImplementsSerializedFrameWrite() bool {
+	return true
+}
+
+// SetIdleTimeout updates the internal idle timeout atomically and refreshes current deadlines.
 func (t *ShmTransport) SetIdleTimeout(d time.Duration) error {
-	t.idleTimeout = d
-	if d == 0 {
+	t.idleTimeoutNs.Store(int64(d))
+	if d <= 0 {
 		t.readDeadline.Store(0)
 		t.writeDeadline.Store(0)
 	} else {
@@ -434,6 +440,7 @@ func (t *ShmTransport) Close() error {
 		return t.onClose()
 	}
 
+	// safe:ignore: mmapMu exclusive write-lock synchronizes MMap.Unmap() against active RLock ring readers/writers
 	t.mmapMu.Lock()
 	defer t.mmapMu.Unlock()
 

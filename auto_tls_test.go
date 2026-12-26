@@ -847,3 +847,74 @@ func TestAutoHelloMTLS_WrongServerNameMissingClientCertAndEmptySANRejected(t *te
 		t.Fatal("expected RequireVerifiedIdentity on udp-hello to fail fast")
 	}
 }
+
+// -----------------------------------------------------------------------------
+
+func TestAutoTLSListener_LocalPlaintextPreservesDirectTCPConnForWritev(t *testing.T) {
+	ln, err := transports.ListenAutoTLS("127.0.0.1:0", 500*time.Millisecond, "auto", "", "", "", nil)
+	if err != nil {
+		t.Fatalf("ListenAutoTLS failed: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	autoLn, ok := ln.(*transports.AutoTLSListener)
+	if !ok || !autoLn.IsPlaintextDegraded() {
+		t.Fatalf("expected AutoTLSListener in local-only plaintext degradation")
+	}
+
+	largePayload := make([]byte, 16*1024)
+	for i := range largePayload {
+		largePayload[i] = byte(i % 251)
+	}
+
+	srvErrCh := make(chan error, 1)
+	go func() {
+		conn, aErr := ln.Accept()
+		if aErr != nil {
+			srvErrCh <- aErr
+			return
+		}
+		defer func() { _ = conn.Close() }()
+
+		framed, ok := conn.(*transports.FramedTCPSocket)
+		if !ok {
+			srvErrCh <- errors.New("expected *transports.FramedTCPSocket from AutoTLSListener")
+			return
+		}
+		if _, isRawTCP := framed.Conn.(*net.TCPConn); !isRawTCP {
+			srvErrCh <- errors.New("expected AutoTLSListener local plaintext conn to preserve raw *net.TCPConn for zero-copy writev(2)")
+			return
+		}
+		got, rErr := framed.ReadMessage()
+		if rErr != nil {
+			srvErrCh <- rErr
+			return
+		}
+		if string(got) != string(largePayload) {
+			srvErrCh <- errors.New("server received mismatched large payload")
+			return
+		}
+		_, wErr := framed.Write(got)
+		srvErrCh <- wErr
+	}()
+
+	cliConn, err := transports.Connect(ln.Addr().String(), 500*time.Millisecond)
+	if err != nil {
+		t.Fatalf("Connect failed: %v", err)
+	}
+	defer func() { _ = cliConn.Close() }()
+
+	if _, err := cliConn.Write(largePayload); err != nil {
+		t.Fatalf("client Write failed: %v", err)
+	}
+	echo, err := cliConn.ReadMessage()
+	if err != nil {
+		t.Fatalf("client ReadMessage failed: %v", err)
+	}
+	if string(echo) != string(largePayload) {
+		t.Fatalf("echo mismatch: got %d bytes, want %d", len(echo), len(largePayload))
+	}
+	if sErr := <-srvErrCh; sErr != nil {
+		t.Fatalf("server assertion failed: %v", sErr)
+	}
+}

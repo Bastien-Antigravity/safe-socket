@@ -41,16 +41,15 @@ func TestFramedTCP_WriteRead_VaryingSizes(t *testing.T) {
 	testPayloadSizes := []int{1, 4, 128, 1024, 65536, 524288}
 
 	for _, size := range testPayloadSizes {
-		t.Run(string(rune(size)), func(t *testing.T) {
+		t.Run(fmt.Sprintf("%dB", size), func(t *testing.T) {
 			payload := make([]byte, size)
 			_, _ = rand.Read(payload)
 
-			done := make(chan struct{})
+			srvErrCh := make(chan error, 1)
 			go func() {
-				defer close(done)
-				conn, err := ln.Accept()
-				if err != nil {
-					t.Errorf("Server accept error: %v", err)
+				conn, aErr := ln.Accept()
+				if aErr != nil {
+					srvErrCh <- fmt.Errorf("server accept error: %w", aErr)
 					return
 				}
 				defer func() { _ = conn.Close() }()
@@ -59,45 +58,46 @@ func TestFramedTCP_WriteRead_VaryingSizes(t *testing.T) {
 
 				// 1. Read with Read()
 				buf := make([]byte, size+100)
-				n, err := serverSock.Read(buf)
-				if err != nil {
-					t.Errorf("Server Read failed: %v", err)
+				n, rErr := serverSock.Read(buf)
+				if rErr != nil {
+					srvErrCh <- fmt.Errorf("server Read failed: %w", rErr)
 					return
 				}
 				if n != size {
-					t.Errorf("Expected %d bytes read, got %d", size, n)
+					srvErrCh <- fmt.Errorf("expected %d bytes read, got %d", size, n)
 					return
 				}
 				if !bytes.Equal(buf[:n], payload) {
-					t.Errorf("Payload mismatch on Read")
+					srvErrCh <- errors.New("payload mismatch on Read")
 					return
 				}
 
 				// 2. Echo back with ReadMessage counterpart
-				msg, err := serverSock.ReadMessage()
-				if err != nil {
-					t.Errorf("Server ReadMessage failed: %v", err)
+				msg, rErr := serverSock.ReadMessage()
+				if rErr != nil {
+					srvErrCh <- fmt.Errorf("server ReadMessage failed: %w", rErr)
 					return
 				}
 				if len(msg) != size {
-					t.Errorf("Expected ReadMessage size %d, got %d", size, len(msg))
+					srvErrCh <- fmt.Errorf("expected ReadMessage size %d, got %d", size, len(msg))
 					return
 				}
 				if !bytes.Equal(msg, payload) {
-					t.Errorf("Payload mismatch on ReadMessage")
+					srvErrCh <- errors.New("payload mismatch on ReadMessage")
 					return
 				}
 
 				// Echo back
-				wN, err := serverSock.Write(msg)
-				if err != nil {
-					t.Errorf("Server Write failed: %v", err)
+				wN, wErr := serverSock.Write(msg)
+				if wErr != nil {
+					srvErrCh <- fmt.Errorf("server Write failed: %w", wErr)
 					return
 				}
 				if wN != size {
-					t.Errorf("Server Write returned %d, expected %d", wN, size)
+					srvErrCh <- fmt.Errorf("server Write returned %d, expected %d", wN, size)
 					return
 				}
+				srvErrCh <- nil
 			}()
 
 			clientConn, err := net.Dial("tcp", ln.Addr().String())
@@ -139,7 +139,9 @@ func TestFramedTCP_WriteRead_VaryingSizes(t *testing.T) {
 				t.Fatalf("Echo payload mismatch")
 			}
 
-			<-done
+			if err := <-srvErrCh; err != nil {
+				t.Fatal(err)
+			}
 		})
 	}
 }

@@ -2,21 +2,21 @@ package utils
 
 // =============================================================================
 // ESSENTIAL PROCESS:
-// Resolves default X.509 TLS/mTLS credential paths on the cold path and extracts
-// verified peer identities (CommonName and SPIFFE URI SAN service accounts) from
-// completed TLS handshakes for cryptographic HelloMsg identity binding.
-// Failure Policy: Missing optional auto-discovered files are skipped cleanly;
-// callers fail fast when required TLS credentials are absent.
+// Validates cold-path TLS enforcement policies and extracts verified peer X.509
+// identities (CommonName and SPIFFE URI SAN service accounts) from completed
+// TLS handshakes for cryptographic HelloMsg identity binding.
+// Failure Policy: Fail-fast on unknown TLS policy strings; TLS credential file
+// paths are injected strictly via SocketConfig (zero hidden env-var or host-path
+// fallbacks at Tier 0).
 //
 // DATA FLOW:
-// 1. Input: Service identity slug, SocketConfig, and tls.ConnectionState.
-// 2. Logic: Resolves TLSMode and cert/key/CA files from explicit config, env vars,
-//    BASTIEN_TLS_DIR, or /etc/bastien/tls, and matches verified X.509 identities.
-// 3. Output: Populated SocketConfig TLS paths and verified identity slices.
+// 1. Input: Explicit SocketConfig.TLSMode, service identity slugs, and tls.ConnectionState.
+// 2. Logic: Canonicalizes and validates TLSMode, checks file existence, and extracts
+//    verified X.509 CN / SPIFFE service-account identities.
+// 3. Output: Validated TLSMode strings and verified identity slices.
 //
 // KEY PARAMETERS:
-// - NormalizeTLSMode: Canonicalizes explicit or BASTIEN_TLS_MODE policies.
-// - ResolveDefaultTLSFiles: Populates missing CA/Cert/Key paths once at boot.
+// - NormalizeTLSMode / ValidateTLSMode: Canonicalizes explicit TLS policy strings.
 // - ExtractVerifiedCertIdentities / MatchesVerifiedIdentity: mTLS identity guard.
 // =============================================================================
 
@@ -25,13 +25,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
-
-	"github.com/Bastien-Antigravity/safe-socket/src/models"
 )
-
-const defaultSystemTLSDir = "/etc/bastien/tls"
 
 var (
 	// ErrTLSCredentialsRequired is returned when a non-local connection lacks required TLS credentials.
@@ -42,29 +37,33 @@ var (
 
 // -----------------------------------------------------------------------------
 
-// NormalizeTLSMode canonicalizes a TLS policy string, falling back to BASTIEN_TLS_MODE or "auto".
+// NormalizeTLSMode canonicalizes an explicit TLS policy string from SocketConfig,
+// defaulting empty strings to "auto" and normalizing "local_plaintext" to "remote_only"
+// for parity with microservice-toolbox.
 func NormalizeTLSMode(mode string) string {
 	normalized := strings.ToLower(strings.TrimSpace(mode))
-	if normalized == "" {
-		normalized = strings.ToLower(strings.TrimSpace(os.Getenv("BASTIEN_TLS_MODE")))
-	}
-	if normalized == "" {
+	switch normalized {
+	case "":
 		return "auto"
+	case "local_plaintext":
+		return "remote_only"
+	default:
+		return normalized
 	}
-	return normalized
 }
 
 // -----------------------------------------------------------------------------
 
 // ValidateTLSMode canonicalizes and strictly validates a TLS policy mode on the cold path.
-// Accepted modes: "auto", "remote_only", "strict", "required", "disabled" (empty defaults to "auto").
+// Accepted modes: "auto", "local_plaintext", "remote_only", "strict", "required", "disabled"
+// (empty defaults to "auto").
 func ValidateTLSMode(mode string) (string, error) {
 	normalized := NormalizeTLSMode(mode)
 	switch normalized {
 	case "auto", "remote_only", "strict", "required", "disabled":
 		return normalized, nil
 	default:
-		return "", fmt.Errorf("%w: %q (expected auto, remote_only, strict, required, or disabled)", ErrInvalidTLSMode, mode)
+		return "", fmt.Errorf("%w: %q (expected auto, local_plaintext, remote_only, strict, required, or disabled)", ErrInvalidTLSMode, mode)
 	}
 }
 
@@ -85,57 +84,6 @@ func NormalizeServiceSlug(identity string) string {
 		return ""
 	}
 	return cleaned
-}
-
-// -----------------------------------------------------------------------------
-
-// ResolveDefaultTLSFiles populates missing TLS file paths in SocketConfig on the cold path.
-// Precedence: explicit SocketConfig -> BASTIEN_TLS_{CA,CERT,KEY} -> $BASTIEN_TLS_DIR -> /etc/bastien/tls.
-// Intentionally excludes ~/.bastien/tls so developer host artifacts never leak into Zone-1 unit tests.
-func ResolveDefaultTLSFiles(identity string, cfg *models.SocketConfig) {
-	if cfg == nil {
-		return
-	}
-
-	if strings.TrimSpace(cfg.CAFile) == "" {
-		if envCA := strings.TrimSpace(os.Getenv("BASTIEN_TLS_CA")); envCA != "" {
-			cfg.CAFile = envCA
-		}
-	}
-	if strings.TrimSpace(cfg.CertFile) == "" {
-		if envCert := strings.TrimSpace(os.Getenv("BASTIEN_TLS_CERT")); envCert != "" {
-			cfg.CertFile = envCert
-		}
-	}
-	if strings.TrimSpace(cfg.KeyFile) == "" {
-		if envKey := strings.TrimSpace(os.Getenv("BASTIEN_TLS_KEY")); envKey != "" {
-			cfg.KeyFile = envKey
-		}
-	}
-
-	candidateDirs := make([]string, 0, 2)
-	if envDir := strings.TrimSpace(os.Getenv("BASTIEN_TLS_DIR")); envDir != "" {
-		candidateDirs = append(candidateDirs, envDir)
-	}
-	candidateDirs = append(candidateDirs, defaultSystemTLSDir)
-
-	slug := NormalizeServiceSlug(identity)
-	for _, dir := range candidateDirs {
-		if strings.TrimSpace(cfg.CAFile) == "" {
-			caCandidate := filepath.Join(dir, "ca.crt")
-			if FileExists(caCandidate) {
-				cfg.CAFile = caCandidate
-			}
-		}
-		if slug != "" && strings.TrimSpace(cfg.CertFile) == "" && strings.TrimSpace(cfg.KeyFile) == "" {
-			certCandidate := filepath.Join(dir, slug+".crt")
-			keyCandidate := filepath.Join(dir, slug+".key")
-			if FileExists(certCandidate) && FileExists(keyCandidate) {
-				cfg.CertFile = certCandidate
-				cfg.KeyFile = keyCandidate
-			}
-		}
-	}
 }
 
 // -----------------------------------------------------------------------------

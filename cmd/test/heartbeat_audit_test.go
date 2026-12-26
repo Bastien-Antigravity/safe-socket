@@ -15,7 +15,7 @@ package test
 // =============================================================================
 
 import (
-	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -29,14 +29,12 @@ func TestHeartbeatAudit(t *testing.T) {
 
 	for _, tr := range transports {
 		t.Run(tr, func(t *testing.T) {
-			path := "test_heartbeat_" + tr
 			var addr string
 			switch tr {
 			case "udp":
 				addr = freeUDPAddr(t)
 			case "shm":
-				addr = path
-				defer func() { _ = os.Remove(path) }()
+				addr = filepath.Join(t.TempDir(), "test_heartbeat_"+tr)
 			default:
 				addr = freeTCPAddr(t)
 			}

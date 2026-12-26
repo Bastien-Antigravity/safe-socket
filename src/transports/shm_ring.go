@@ -119,22 +119,28 @@ func (t *ShmTransport) isPeerDead() bool {
 // -----------------------------------------------------------------------------
 
 func (t *ShmTransport) refreshReadDeadline() {
-	if t.idleTimeout > 0 {
-		t.readDeadline.Store(time.Now().Add(t.idleTimeout).UnixNano())
+	d := t.idleTimeoutNs.Load()
+	if d <= 0 {
+		return
 	}
+	now := time.Now().UnixNano()
+	t.readDeadline.Store(now + d)
 	if t.MyActivity != nil {
-		atomic.StoreUint64(t.MyActivity, uint64(time.Now().UnixNano()))
+		atomic.StoreUint64(t.MyActivity, uint64(now))
 	}
 }
 
 // -----------------------------------------------------------------------------
 
 func (t *ShmTransport) refreshWriteDeadline() {
-	if t.idleTimeout > 0 {
-		t.writeDeadline.Store(time.Now().Add(t.idleTimeout).UnixNano())
+	d := t.idleTimeoutNs.Load()
+	if d <= 0 {
+		return
 	}
+	now := time.Now().UnixNano()
+	t.writeDeadline.Store(now + d)
 	if t.MyActivity != nil {
-		atomic.StoreUint64(t.MyActivity, uint64(time.Now().UnixNano()))
+		atomic.StoreUint64(t.MyActivity, uint64(now))
 	}
 }
 

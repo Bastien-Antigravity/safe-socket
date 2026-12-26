@@ -1,32 +1,35 @@
 // =============================================================================
 // ESSENTIAL PROCESS:
-// C++ header-only client wrapper for the safe-socket library, providing RAII
-// connection management, framed read/write operations, and CGO bridge interop.
+// C++ header-only client/server wrapper for the safe-socket library, providing
+// RAII connection management, deduplicated handle I/O, exact-size ReceiveAlloc,
+// and 3-state write outcome semantics over the libsafesocket C ABI v1.
 //
 // DATA FLOW:
-// 1. Input: Network addresses, payloads (bytes/strings), and timeout options.
-// 2. Logic: Calls libsafesocket C ABI for socket creation, read, write, and close.
-// 3. Output: Dispatches length-prefixed frames over robust TCP connections.
+// 1. Input: Network addresses, payloads (bytes/strings), and SocketConfig options.
+// 2. Logic: Calls libsafesocket C ABI via shared detail::SocketHandleBase.
+// 3. Output: Dispatches and receives length-prefixed frames with RAII cleanup.
 //
 // KEY PARAMETERS:
-// - profile_name: TCP handshake identity profile name.
-// - address: Target host:port socket address string.
+// - profile_name: Socket profile and optional identity (e.g. "tcp-hello:svc").
+// - address: Target host:port socket address or SHM file path.
 // =============================================================================
 
 #ifndef SAFESOCKET_HPP
 #define SAFESOCKET_HPP
 
+#include <cstdint>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
-#include <stdexcept>
-#include <memory>
-#include <iostream>
-#include <cstdint>
 
 // Include the generated C header
 #include "../libsafesocket/libsafesocket.h"
 
 namespace safesock {
+
+// -----------------------------------------------------------------------------
 
 enum class WriteStatus : int {
     Ok = 0,
@@ -68,19 +71,31 @@ struct SocketConfig {
     int verify_client = -1;
 };
 
-class SafeSocketConnection {
+// -----------------------------------------------------------------------------
+
+namespace detail {
+
+struct BufferGuard {
+    unsigned char* ptr = nullptr;
+    ~BufferGuard() {
+        if (ptr != nullptr) {
+            SafeSocket_FreeBuffer(ptr);
+        }
+    }
+};
+
+class SocketHandleBase {
 public:
-    explicit SafeSocketConnection(int32_t handle) : handle_(handle), closed_(false) {}
-    
-    ~SafeSocketConnection() {
+    explicit SocketHandleBase(int32_t handle) : handle_(handle), closed_(false) {}
+
+    virtual ~SocketHandleBase() {
         try {
             close();
         } catch (...) {}
     }
 
-    // Disable copy
-    SafeSocketConnection(const SafeSocketConnection&) = delete;
-    SafeSocketConnection& operator=(const SafeSocketConnection&) = delete;
+    SocketHandleBase(const SocketHandleBase&) = delete;
+    SocketHandleBase& operator=(const SocketHandleBase&) = delete;
 
     void send(const std::vector<uint8_t>& data) {
         WriteOutcome outcome = send_with_outcome(data);
@@ -106,9 +121,25 @@ public:
         return WriteOutcome{st, out_written, getLastError()};
     }
 
-    std::vector<uint8_t> receive(int max_length = 65535) {
+    std::vector<uint8_t> receive_alloc() {
+        unsigned char* raw_buf = nullptr;
+        int n = SafeSocket_ReceiveAlloc(handle_, &raw_buf);
+        if (n == -1) {
+            throw SafeSocketError(getLastError());
+        }
+        BufferGuard guard{raw_buf};
+        if (n == 0 || raw_buf == nullptr) {
+            return {};
+        }
+        return std::vector<uint8_t>(raw_buf, raw_buf + static_cast<size_t>(n));
+    }
+
+    std::vector<uint8_t> receive(int max_length = 0) {
         if (max_length < 0) {
             throw SafeSocketError("invalid negative max_length");
+        }
+        if (max_length == 0) {
+            return receive_alloc();
         }
         std::vector<uint8_t> buffer(static_cast<size_t>(max_length));
         unsigned char* ptr = buffer.empty() ? nullptr : buffer.data();
@@ -142,7 +173,7 @@ public:
         }
     }
 
-private:
+protected:
     std::string getLastError() const {
         char* err = SafeSocket_GetSocketError();
         return err ? std::string(err) : "Unknown error";
@@ -152,96 +183,49 @@ private:
     bool closed_;
 };
 
-class SafeSocket {
+} // namespace detail
+
+// -----------------------------------------------------------------------------
+
+class SafeSocketConnection : public detail::SocketHandleBase {
 public:
-    SafeSocket(const std::string& profile_name, const std::string& address, 
-               const SocketConfig& config = {}, const std::string& socket_type = "client", 
-               bool auto_connect = false) 
-        : closed_(false) {
-        
+    explicit SafeSocketConnection(int32_t handle) : detail::SocketHandleBase(handle) {}
+};
+
+// -----------------------------------------------------------------------------
+
+class SafeSocket : public detail::SocketHandleBase {
+public:
+    SafeSocket(const std::string& profile_name, const std::string& address,
+               const SocketConfig& config = {}, const std::string& socket_type = "client",
+               bool auto_connect = false)
+        : detail::SocketHandleBase(-1) {
         handle_ = SafeSocket_CreateWithTLS(
-            (char*)profile_name.c_str(),
-            (char*)address.c_str(),
-            (char*)config.public_ip.c_str(),
-            (char*)config.cert_file.c_str(),
-            (char*)config.key_file.c_str(),
-            (char*)config.ca_file.c_str(),
-            (char*)config.tls_mode.c_str(),
+            const_cast<char*>(profile_name.c_str()),
+            const_cast<char*>(address.c_str()),
+            const_cast<char*>(config.public_ip.c_str()),
+            const_cast<char*>(config.cert_file.c_str()),
+            const_cast<char*>(config.key_file.c_str()),
+            const_cast<char*>(config.ca_file.c_str()),
+            const_cast<char*>(config.tls_mode.c_str()),
             config.verify_client,
             config.handshake_timeout_ms,
             config.deadline_ms,
             config.heartbeat_interval_ms,
-            (char*)socket_type.c_str(),
+            const_cast<char*>(socket_type.c_str()),
             auto_connect ? 1 : 0
         );
-        
+
         if (handle_ == -1) {
+            closed_ = true;
             throw SafeSocketError(getLastError());
         }
     }
-
-    ~SafeSocket() {
-        try {
-            close();
-        } catch (...) {}
-    }
-
-    // Disable copy
-    SafeSocket(const SafeSocket&) = delete;
-    SafeSocket& operator=(const SafeSocket&) = delete;
 
     void open() {
         if (SafeSocket_Open(handle_) == -1) {
             throw SafeSocketError(getLastError());
         }
-    }
-
-    void close() {
-        if (!closed_) {
-            if (SafeSocket_Close(handle_) == -1) {
-                closed_ = true;
-                throw SafeSocketError(getLastError());
-            }
-            closed_ = true;
-        }
-    }
-
-    void send(const std::vector<uint8_t>& data) {
-        WriteOutcome outcome = send_with_outcome(data);
-        if (outcome.status == WriteStatus::Ok) {
-            return;
-        }
-        if (outcome.status == WriteStatus::DeliveryUnknown) {
-            throw DeliveryUnknownError(outcome.error, outcome.bytes_written);
-        }
-        throw SafeSocketError(outcome.error);
-    }
-
-    WriteOutcome send_with_outcome(const std::vector<uint8_t>& data) {
-        unsigned char* ptr = data.empty() ? nullptr : const_cast<unsigned char*>(data.data());
-        int out_written = 0;
-        int out_status = static_cast<int>(WriteStatus::NotSent);
-        if (SafeSocket_SendEx(handle_, ptr, static_cast<int>(data.size()), &out_written, &out_status) == 0) {
-            return WriteOutcome{WriteStatus::Ok, out_written, ""};
-        }
-        WriteStatus st = (out_status == static_cast<int>(WriteStatus::DeliveryUnknown))
-                             ? WriteStatus::DeliveryUnknown
-                             : WriteStatus::NotSent;
-        return WriteOutcome{st, out_written, getLastError()};
-    }
-
-    std::vector<uint8_t> receive(int max_length = 65535) {
-        if (max_length < 0) {
-            throw SafeSocketError("invalid negative max_length");
-        }
-        std::vector<uint8_t> buffer(static_cast<size_t>(max_length));
-        unsigned char* ptr = buffer.empty() ? nullptr : buffer.data();
-        int n = SafeSocket_Receive(handle_, ptr, max_length);
-        if (n == -1) {
-            throw SafeSocketError(getLastError());
-        }
-        buffer.resize(static_cast<size_t>(n));
-        return buffer;
     }
 
     void listen() {
@@ -257,41 +241,21 @@ public:
         }
         return std::make_unique<SafeSocketConnection>(conn_handle);
     }
-
-    void set_deadline(double seconds) {
-        if (SafeSocket_SetDeadline(handle_, seconds) == -1) {
-            throw SafeSocketError(getLastError());
-        }
-    }
-
-    void set_idle_timeout(double seconds) {
-        if (SafeSocket_SetIdleTimeout(handle_, seconds) == -1) {
-            throw SafeSocketError(getLastError());
-        }
-    }
-
-private:
-    std::string getLastError() const {
-        char* err = SafeSocket_GetSocketError();
-        return err ? std::string(err) : "Unknown error";
-    }
-
-    int32_t handle_;
-    bool closed_;
 };
 
-// Factory functions
-inline std::unique_ptr<SafeSocket> create(const std::string& profile_name, const std::string& address, 
-                                          const std::string& public_ip = "", const std::string& socket_type = "client", 
+// -----------------------------------------------------------------------------
+
+inline std::unique_ptr<SafeSocket> create(const std::string& profile_name, const std::string& address,
+                                          const std::string& public_ip = "", const std::string& socket_type = "client",
                                           bool auto_connect = false) {
     SocketConfig config;
     config.public_ip = public_ip;
     return std::make_unique<SafeSocket>(profile_name, address, config, socket_type, auto_connect);
 }
 
-inline std::unique_ptr<SafeSocket> create_with_config(const std::string& profile_name, const std::string& address, 
-                                                       const SocketConfig& config, const std::string& socket_type = "client", 
-                                                       bool auto_connect = false) {
+inline std::unique_ptr<SafeSocket> create_with_config(const std::string& profile_name, const std::string& address,
+                                                      const SocketConfig& config, const std::string& socket_type = "client",
+                                                      bool auto_connect = false) {
     return std::make_unique<SafeSocket>(profile_name, address, config, socket_type, auto_connect);
 }
 

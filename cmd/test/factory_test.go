@@ -25,6 +25,7 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -203,7 +204,7 @@ func TestTCP_Hello(t *testing.T) {
 
 		if hc, ok := inner.(*facade.HandshakeConnection); ok {
 			name, _ := hc.Identity.FromName()
-			fmt.Printf("Handshake Identity Name: %s\n", name)
+			t.Logf("Handshake Identity Name: %s", name)
 		} else {
 			errChan <- fmt.Errorf("Connection is not a HandshakeConnection")
 			return
@@ -563,8 +564,7 @@ func TestUDP_LargePacketAndMultiPacketSession(t *testing.T) {
 
 // TestSHM_FullExchange Verifies server/client exchange via SHM
 func TestSHM_FullExchange(t *testing.T) {
-	path := "test_shm_exchange"
-	defer func() { _ = os.Remove(path) }()
+	path := filepath.Join(t.TempDir(), "test_shm_exchange")
 
 	// 1. Create Server
 	server, err := factory.Create("shm", path, "", "server", true)
@@ -629,8 +629,7 @@ func TestSHM_FullExchange(t *testing.T) {
 // TestSHM_HelloIdentityAndReconnect verifies shm-hello preserves service identity
 // (distinct from file path) and allows subsequent client reconnections after close.
 func TestSHM_HelloIdentityAndReconnect(t *testing.T) {
-	path := "test_shm_hello_reconnect"
-	defer func() { _ = os.Remove(path) }()
+	path := filepath.Join(t.TempDir(), "test_shm_hello_reconnect")
 
 	server, err := factory.Create("shm-hello:shm-srv", path, "", "server", true)
 	if err != nil {
@@ -711,17 +710,14 @@ func TestSHM_HelloIdentityAndReconnect(t *testing.T) {
 func TestTLS_Hello(t *testing.T) {
 	addr := freeTCPAddr(t)
 
-	// 1. Generate Certificates
-	certFile := "test_server.crt"
-	keyFile := "test_server.key"
+	// 1. Generate Certificates in TempDir
+	tmpDir := t.TempDir()
+	certFile := filepath.Join(tmpDir, "test_server.crt")
+	keyFile := filepath.Join(tmpDir, "test_server.key")
 	err := generateSelfSignedCert(certFile, keyFile)
 	if err != nil {
 		t.Fatalf("Failed to generate certs: %v", err)
 	}
-	defer func() {
-		_ = os.Remove(certFile)
-		_ = os.Remove(keyFile)
-	}()
 
 	// 2. Start Server with TLS config
 	config := models.SocketConfig{

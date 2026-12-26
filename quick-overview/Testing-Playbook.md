@@ -66,20 +66,24 @@ Verifies that heartbeats honor the `2.5x` safety ratio and are disabled below tr
 Verifies serialized concurrent `Read`/`ReadMessage`, lossless partial-header timeout recovery, fail-closed closure on truncated headers/bodies, header-bounded `ReadMessageBounded`, and Slow-Loris handshake rejection.
 - **Key Tests**: `TestFramedTCP_*` (`src/transports/framed_tcp_connection_test.go`), `TestOOMProtection*` (`src/transports/oom_test.go`), `TestTCPProbeResilience`, `TestTCPInvalidProtocolFailsStrictly`, `TestHandshakeSlowLorisTimeout` (`cmd/test/probe_resilience_test.go`), and `TestRoleSegregatedClientAndServer` (`src/factory/socket_factory_test.go`).
 
-### 4. Dual-Mode `auto-hello` TLS, mTLS Identity Binding & Fail-Closed Policy
-Verifies local plaintext + remote mTLS multiplexing on one port, rejection of unprovisioned remote plaintext (`ErrTLSCredentialsRequired`), unknown `TLSMode` (`ErrInvalidTLSMode`), expired/not-yet-valid certs, wrong `ServerName`, empty-CN/SAN cert bypass prevention, `GetPeerVerification`, and `*tls.Conn` socket option unwrapping.
-- **Key Tests**: `auto_tls_test.go`, `TestTLS_Hello` (`cmd/test/factory_test.go`), and `TestFramedTCP_TLSUnwrapAndCloseOnPartialWrite` (`src/transports/framed_tcp_connection_test.go`).
+### 4. Dual-Mode `auto-hello` TLS, mTLS Identity Binding, Direct `writev` & Pure `SocketConfig`
+Verifies local plaintext + remote mTLS multiplexing on one port, direct `*net.TCPConn` preservation on the local plaintext path (`TestAutoTLSListener_LocalPlaintextPreservesDirectTCPConnForWritev`), rejection of unprovisioned remote plaintext (`ErrTLSCredentialsRequired`), unknown `TLSMode` (`ErrInvalidTLSMode`), `local_plaintext` normalization, `SocketConfig.IsDocker` override, expired/not-yet-valid certs, wrong `ServerName`, empty-CN/SAN cert bypass prevention, `GetPeerVerification`, `RequireVerifiedIdentity` rejection on raw `tls`, and `*tls.Conn` socket option unwrapping.
+- **Key Tests**: `auto_tls_test.go`, `src/factory/socket_factory_test.go` (`TestFactory_PureConfigTLSModeAndIsDockerOverride`), `TestTLS_Hello` (`cmd/test/factory_test.go`), and `TestFramedTCP_TLSUnwrapAndCloseOnPartialWrite` (`src/transports/framed_tcp_connection_test.go`).
 
-### 5. Reliable UDP Ordering, UDP Session Reaping & SHM Exclusive Ownership
-Verifies sliding-window RUDP ordering, duplicate suppression, terminal `ErrDeliveryFailed`, UDP overflow counters & idle session reaping, SHM `0600` permissions, exclusive atomic client claim (`ErrShmBusy`), monotonic `SessionGen`, and dead-PID zombie reclamation.
-- **Key Tests**: `src/facade/reliable_connection_test.go`, `src/transports/shm_ownership_test.go`, `src/transports/shm_phase3_test.go`, and `TestSHM_FullExchange` / `TestSHM_HelloIdentityAndReconnect` (`cmd/test/factory_test.go`).
+### 5. Reliable UDP Ordering, UDP Session Reaping, SHM Exclusive Ownership & Core Unit Coverage
+Verifies sliding-window RUDP ordering, duplicate suppression, terminal `ErrDeliveryFailed`, UDP overflow counters & idle session reaping, SHM `0600` permissions, exclusive atomic client claim (`ErrShmBusy`), monotonic `SessionGen`, dead-PID zombie reclamation, plus dedicated package unit suites for `cgo_bridge`, `profiles`, `protocols`, and 11-level `interfaces.Logger`.
+- **Key Tests**: `src/facade/reliable_connection_test.go`, `src/transports/shm_ownership_test.go`, `src/transports/shm_phase3_test.go`, `src/cgo_bridge/bridge_test.go`, `src/profiles/profile_test.go`, `src/protocols/hello_protocol_test.go`, `src/interfaces/logger_test.go`, and `TestSHM_FullExchange` / `TestSHM_HelloIdentityAndReconnect` (`cmd/test/factory_test.go`).
 
 ### 6. Infinite Wait (Forever), Zombie Detection & Benchmarks (`-benchmem`)
-Confirms `SetIdleTimeout(0)` / `DisableTimeout: true` clears deadlines, silent peers time out cleanly, and hot-path throughput/allocations stay regression-tested (`0 B/op`, `0 allocs/op` on `BenchmarkFramedTCP_SmallFrameZeroAlloc`).
-- **Key Tests & Benchmarks**: `TestForeverTimeoutParity` (`src/transports/forever_test.go`), `TestZombieDetection` (`src/transports/zombie_test.go`), `src/transports/benchmark_test.go`, and `benchmarks_test.go` (`BenchmarkMatrix_TCP`, `BenchmarkMatrix_MTLS`, `BenchmarkMatrix_SHM`, `BenchmarkMatrix_RUDP`, `BenchmarkMatrix_TCP_Concurrency`).
+Confirms `SetIdleTimeout(0)` / `DisableTimeout: true` clears deadlines (with zero-syscall SHM `idleTimeoutNs == 0` fast path), silent peers time out cleanly, and hot-path throughput/allocations stay regression-tested (`0 B/op`, `0 allocs/op` on `BenchmarkFramedTCP_SmallFrameZeroAlloc`).
+- **Key Tests & Benchmarks**: `TestForeverTimeoutParity` (`src/transports/forever_test.go`), `TestZombieDetection` (`src/transports/zombie_test.go`), `src/transports/benchmark_test.go` (`BenchmarkFramedTCP_SmallFrameZeroAlloc`, `BenchmarkSHM_InfiniteWaitThroughput`, `BenchmarkAutoTLS_LocalPlaintextLargeFrame`), and `benchmarks_test.go` (`BenchmarkMatrix_TCP`, `BenchmarkMatrix_MTLS`, `BenchmarkMatrix_SHM`, `BenchmarkMatrix_RUDP`, `BenchmarkMatrix_TCP_Concurrency`).
 ```bash
 go test -run=^$ -bench=. -benchmem . ./src/transports
 ```
+
+### 7. Zone-2 Drop-In Logger & Ecosystem Scenarios (`sandbox-testing`)
+Verifies compile-time and runtime drop-in compatibility of `flexible-logger`, `universal-logger`, `microservice-toolbox/logger`, and `distributed-config/utils.Logger` into `safesocket.SocketConfig.Logger`, non-owning close isolation, and anti-recursion when `flexible-logger` ships packed Cap'n Proto `LoggerMsg` frames over a `safe-socket` network sink.
+- **Key Tests**: `sandbox-testing/02-Scenarios/go/safe_socket_logger_dropin_test.go` (`TestSafeSocketLoggerDropIn_MultiLoggerAndLifecycleIsolation`, `TestSafeSocketLoggerDropIn_NetworkSinkOverSafeSocketAntiRecursion`) and `sandbox-testing/02-Scenarios/go/safe_socket_identity_test.go`.
 
 ## Integration & Stress Suites (`cmd/test/`)
 

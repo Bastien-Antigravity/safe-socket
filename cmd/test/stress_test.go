@@ -16,7 +16,7 @@ package test
 
 import (
 	"fmt"
-	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -36,10 +36,9 @@ func TestStress_Concurrency(t *testing.T) {
 			messagesPerClient := 10
 
 			if tr == "shm" {
-				addr = "stress_shm_file"
+				addr = filepath.Join(t.TempDir(), "stress_shm_file")
 				numClients = 1           // SHM is strictly 1-to-1 in current implementation
 				messagesPerClient = 1000 // Stress by volume instead of concurrency
-				defer func() { _ = os.Remove(addr) }()
 			} else {
 				addr = freeTCPAddr(t)
 			}

@@ -61,6 +61,14 @@ type SocketConfig struct {
 	// When 0, defaults to 0600 (owner read/write only).
 	ShmPerm os.FileMode
 
+	// Logger is an optional non-owning 11-level logger injected at socket construction time.
+	// When nil, safe-socket uses a zero-allocation NoOpLogger singleton.
+	Logger Logger
+
+	// IsDocker optionally overrides containerized deployment mode detection (hybrid timeouts
+	// and TCP keepalive period). When nil, ResolveIsDocker falls back to IsDockerRuntime().
+	IsDocker *bool
+
 	// TLS Configuration
 	CertFile                string
 	KeyFile                 string

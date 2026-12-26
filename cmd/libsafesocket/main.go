@@ -229,7 +229,8 @@ func SafeSocket_Send(handle int32, data *C.uchar, length C.int) int32 {
 
 	var buf []byte
 	if length > 0 {
-		buf = C.GoBytes(unsafe.Pointer(data), length)
+		// Synchronous Send never retains buf after returning, enabling zero-copy C-buffer viewing.
+		buf = unsafe.Slice((*byte)(unsafe.Pointer(data)), int(length))
 	} else {
 		buf = []byte{}
 	}
@@ -257,7 +258,8 @@ func SafeSocket_SendEx(handle int32, data *C.uchar, length C.int, outWritten *C.
 
 	var buf []byte
 	if length > 0 {
-		buf = C.GoBytes(unsafe.Pointer(data), length)
+		// Synchronous SendEx never retains buf after returning, enabling zero-copy C-buffer viewing.
+		buf = unsafe.Slice((*byte)(unsafe.Pointer(data)), int(length))
 	} else {
 		buf = []byte{}
 	}

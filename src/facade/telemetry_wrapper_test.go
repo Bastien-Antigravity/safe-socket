@@ -226,10 +226,12 @@ func TestSegregatedChannelExtraction(t *testing.T) {
 
 	var mu sync.Mutex
 	var channels []string
+	var timestamps []time.Time
 
 	SetTelemetryHook(func(ev TelemetryEvent) {
 		mu.Lock()
 		channels = append(channels, ev.Channel)
+		timestamps = append(timestamps, ev.Timestamp)
 		mu.Unlock()
 	})
 	SetTelemetryEnabled(true)
@@ -242,13 +244,10 @@ func TestSegregatedChannelExtraction(t *testing.T) {
 	mock := &mockTransportConn{}
 	tc := NewTelemetryConnection(mock, "client", "tcp", "tcp-hello", "peer", "", "")
 
-	// Write empty frame -> heartbeat
+	// Write empty frame -> heartbeat; all non-empty frames -> pure Tier-0 frame channel
 	_, _ = tc.Write([]byte{})
-	// Write SYNC_CONFIG -> sync_config
 	_, _ = tc.Write([]byte("SYNC_CONFIG:v1"))
-	// Write LOG_BATCH -> log_batch
 	_, _ = tc.Write([]byte("LOG_BATCH:entry"))
-	// Write standard frame -> frame
 	_, _ = tc.Write([]byte("OTHER_DATA"))
 
 	FlushTelemetry(200 * time.Millisecond)
@@ -259,8 +258,8 @@ func TestSegregatedChannelExtraction(t *testing.T) {
 	expectedChannels := []string{
 		"safesocket:lifecycle", // connect from NewTelemetryConnection
 		"safesocket:heartbeat",
-		"safesocket:sync_config",
-		"safesocket:log_batch",
+		"safesocket:frame",
+		"safesocket:frame",
 		"safesocket:frame",
 	}
 
@@ -270,6 +269,9 @@ func TestSegregatedChannelExtraction(t *testing.T) {
 	for i, exp := range expectedChannels {
 		if channels[i] != exp {
 			t.Errorf("channel[%d]: expected %q, got %q", i, exp, channels[i])
+		}
+		if timestamps[i].Location() != time.UTC {
+			t.Errorf("timestamp[%d] must be UTC, got location %v", i, timestamps[i].Location())
 		}
 	}
 }

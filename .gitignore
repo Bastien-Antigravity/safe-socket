@@ -28,6 +28,7 @@ desktop.ini
 # Rust
 target/
 Cargo.lock
+!safesock/rust/Cargo.lock
 
 # Go
 vendor/
@@ -61,13 +62,16 @@ obj/
 *.dll
 *.out
 
-# Safesock compiled libraries
+# Safesock compiled libraries & example binaries
 safesock/libsafesocket/*.so
 safesock/libsafesocket/*.dylib
 safesock/libsafesocket/*.dll
 safesock/python/safesocket/*.so
 safesock/python/safesocket/*.dylib
 safesock/python/safesocket/*.dll
+safesock/cpp/examples/basic_usage
+safesock/cpp/examples/matrix_client
+matrix_server
 
 # --- Secrets & Config ---
 .env*
@@ -91,5 +95,8 @@ temp/
 *.pyc
 .venv/
 .pytest_cache/
+.ruff_cache/
+safesock/python/.pytest_cache/
+safesock/python/.ruff_cache/
 .coverage
 htmlcov/

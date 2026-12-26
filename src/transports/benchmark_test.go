@@ -159,3 +159,120 @@ func BenchmarkSHM_Throughput(b *testing.B) {
 		b.Fatalf("SHM Server Read failed: %v", err)
 	}
 }
+
+// -----------------------------------------------------------------------------
+
+// BenchmarkSHM_InfiniteWaitThroughput measures SHM ring throughput in its default
+// infinite-wait mode (idleTimeout == 0), confirming zero per-frame time.Now() overhead.
+func BenchmarkSHM_InfiniteWaitThroughput(b *testing.B) {
+	shmPath := filepath.Join(b.TempDir(), "bench_shm_infinite")
+
+	ln, err := ListenShm(shmPath, 0)
+	if err != nil {
+		b.Fatalf("ListenShm(0) failed: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	serverConnCh := make(chan error, 1)
+	payload := bytes.Repeat([]byte("I"), 256)
+	readBuf := make([]byte, 512)
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			serverConnCh <- err
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		for i := 0; i < b.N; i++ {
+			if _, err := conn.Read(readBuf); err != nil {
+				serverConnCh <- err
+				return
+			}
+		}
+		serverConnCh <- nil
+	}()
+
+	client, err := ConnectShm(shmPath, 0)
+	if err != nil {
+		b.Fatalf("ConnectShm(0) failed: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		if _, err := client.Write(payload); err != nil {
+			b.Fatalf("SHM Write failed: %v", err)
+		}
+	}
+
+	b.StopTimer()
+	if err := <-serverConnCh; err != nil {
+		b.Fatalf("SHM Server Read failed: %v", err)
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+// BenchmarkAutoTLS_LocalPlaintextLargeFrame benchmarks large (32KB) frame echo over
+// AutoTLSListener local plaintext, verifying direct *net.TCPConn writev(2) zero-copy I/O.
+func BenchmarkAutoTLS_LocalPlaintextLargeFrame(b *testing.B) {
+	ln, err := ListenAutoTLS("127.0.0.1:0", 0, "auto", "", "", "", nil)
+	if err != nil {
+		b.Fatalf("ListenAutoTLS failed: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	payload := bytes.Repeat([]byte("W"), 32*1024)
+	readBuf := make([]byte, 32*1024)
+
+	srvDone := make(chan error, 1)
+	go func() {
+		conn, aErr := ln.Accept()
+		if aErr != nil {
+			srvDone <- aErr
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		buf := make([]byte, len(payload))
+		for i := 0; i < b.N; i++ {
+			n, rErr := conn.Read(buf)
+			if rErr != nil {
+				srvDone <- rErr
+				return
+			}
+			if _, wErr := conn.Write(buf[:n]); wErr != nil {
+				srvDone <- wErr
+				return
+			}
+		}
+		srvDone <- nil
+	}()
+
+	cli, err := Connect(ln.Addr().String(), 0)
+	if err != nil {
+		b.Fatalf("Connect failed: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		if _, err := cli.Write(payload); err != nil {
+			b.Fatalf("Write failed: %v", err)
+		}
+		if _, err := cli.Read(readBuf); err != nil {
+			b.Fatalf("Read failed: %v", err)
+		}
+	}
+
+	b.StopTimer()
+	if err := <-srvDone; err != nil {
+		b.Fatalf("server error: %v", err)
+	}
+}

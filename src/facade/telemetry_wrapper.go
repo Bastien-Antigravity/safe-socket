@@ -23,7 +23,6 @@ package facade
 // =============================================================================
 
 import (
-	"bytes"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -51,7 +50,7 @@ type TelemetryEvent struct {
 	PeerName    string // Authenticated peer name from HelloMsg (if available)
 	LocalAddr   string
 	RemoteAddr  string
-	Channel     string // Segregated channel e.g. "safesocket:frame", "safesocket:heartbeat", "safesocket:sync_config", "safesocket:log_batch"
+	Channel     string // Pure Tier-0 transport channel: "safesocket:lifecycle", "safesocket:heartbeat", or "safesocket:frame"
 	Bytes       int
 	HasError    bool
 	Timestamp   time.Time
@@ -205,16 +204,11 @@ func ProcessedTelemetryEvents() uint64 {
 
 // -----------------------------------------------------------------------------
 
-// detectChannel classifies payload into segregated channels without mutating wire format.
+// detectChannel classifies payload strictly by Tier-0 framing (heartbeat vs data frame)
+// without inspecting application-layer payload bytes.
 func detectChannel(payload []byte) string {
 	if len(payload) == 0 {
 		return "safesocket:heartbeat"
-	}
-	if bytes.HasPrefix(payload, []byte("SYNC_CONFIG")) {
-		return "safesocket:sync_config"
-	}
-	if bytes.HasPrefix(payload, []byte("LOG_BATCH")) {
-		return "safesocket:log_batch"
 	}
 	return "safesocket:frame"
 }
@@ -302,7 +296,7 @@ func NewTelemetryConnection(
 			LocalAddr:   localAddr,
 			RemoteAddr:  remoteAddr,
 			Channel:     "safesocket:lifecycle",
-			Timestamp:   time.Now(),
+			Timestamp:   time.Now().UTC(),
 		})
 	}
 
@@ -329,7 +323,7 @@ func (tc *TelemetryConnection) Write(p []byte) (int, error) {
 			Channel:     channel,
 			Bytes:       n,
 			HasError:    err != nil,
-			Timestamp:   time.Now(),
+			Timestamp:   time.Now().UTC(),
 		})
 	}
 	return n, err
@@ -360,7 +354,7 @@ func (tc *TelemetryConnection) Read(p []byte) (int, error) {
 			Channel:     channel,
 			Bytes:       n,
 			HasError:    err != nil,
-			Timestamp:   time.Now(),
+			Timestamp:   time.Now().UTC(),
 		})
 	}
 	return n, err
@@ -405,7 +399,7 @@ func (tc *TelemetryConnection) recordReadMessage(msg []byte, err error) {
 			Channel:     channel,
 			Bytes:       n,
 			HasError:    err != nil,
-			Timestamp:   time.Now(),
+			Timestamp:   time.Now().UTC(),
 		})
 	}
 }
@@ -424,7 +418,7 @@ func (tc *TelemetryConnection) Close() error {
 			RemoteAddr:  tc.remoteAddr,
 			Channel:     "safesocket:lifecycle",
 			HasError:    err != nil,
-			Timestamp:   time.Now(),
+			Timestamp:   time.Now().UTC(),
 		})
 	}
 	return err

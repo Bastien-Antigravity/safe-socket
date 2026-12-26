@@ -71,6 +71,17 @@ type ServerSocket = interfaces.ServerSocket
 // Identity is an alias for the HelloMsg schema to simplify usage.
 type Identity = schemas.HelloMsg
 
+// Logger is an alias for the canonical 11-level non-owning logging contract.
+type Logger = interfaces.Logger
+
+// NoOpLogger is a silent discard logger conforming to Logger.
+type NoOpLogger = interfaces.NoOpLogger
+
+// EnsureSafeLogger returns a zero-allocation NoOpLogger singleton if l is nil.
+func EnsureSafeLogger(l Logger) Logger {
+	return interfaces.EnsureSafeLogger(l)
+}
+
 // SocketType aliases removed to simplify API. Use "client" or "server" strings.
 
 // -----------------------------------------------------------------------------
@@ -114,11 +125,10 @@ func CreateServerWithConfig(profileName, address string, config models.SocketCon
 	return factory.CreateServerWithConfig(profileName, address, config, autoConnect)
 }
 
-// CreateHybrid creates a socket pre-configured with transport- and deployment-mode-aware
-// hybrid timeouts (0 on SHM; 10m/60s on local TCP; 3m/30s on Docker TCP with 2.5x auto-heartbeats).
+// CreateHybrid is a compatibility alias for Create, which applies transport- and
+// deployment-mode-aware hybrid timeouts (0 on SHM; 10m/60s local TCP; 3m/30s Docker TCP).
 func CreateHybrid(profileName, address, publicIP string, socketType string, autoConnect bool) (Socket, error) {
-	cfg := models.NewHybridSocketConfig(profileName, socketType, publicIP, models.IsDockerRuntime())
-	return factory.CreateWithConfig(profileName, address, cfg, socketType, autoConnect)
+	return Create(profileName, address, publicIP, socketType, autoConnect)
 }
 
 // ResolveHybridTimeouts returns the canonical (Deadline, HeartbeatInterval) pair for a transport & mode.
@@ -153,6 +163,11 @@ func GetIdentity(conn interfaces.TransportConnection) *Identity {
 	// 4. Try peeling TelemetryConnection wrapper
 	if tc, ok := conn.(*facade.TelemetryConnection); ok {
 		return GetIdentity(tc.TransportConnection)
+	}
+
+	// 5. Try peeling ReliableConnection wrapper
+	if rc, ok := conn.(*facade.ReliableConnection); ok {
+		return GetIdentity(rc.TransportConnection)
 	}
 
 	return nil
@@ -190,6 +205,10 @@ func GetPeerVerification(conn interfaces.TransportConnection) (PeerVerification,
 
 	if tc, ok := conn.(*facade.TelemetryConnection); ok {
 		return GetPeerVerification(tc.TransportConnection)
+	}
+
+	if rc, ok := conn.(*facade.ReliableConnection); ok {
+		return GetPeerVerification(rc.TransportConnection)
 	}
 
 	return PeerVerification{}, false

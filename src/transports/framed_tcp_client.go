@@ -24,8 +24,18 @@ import (
 	"time"
 
 	"github.com/Bastien-Antigravity/safe-socket/src/interfaces"
+	"github.com/Bastien-Antigravity/safe-socket/src/models"
 	"github.com/Bastien-Antigravity/safe-socket/src/utils"
 )
+
+// -----------------------------------------------------------------------------
+
+func defaultKeepAlivePeriod() time.Duration {
+	if models.IsDockerRuntime() {
+		return models.DockerTCPKeepAlivePeriod
+	}
+	return models.LocalTCPKeepAlivePeriod
+}
 
 // -----------------------------------------------------------------------------
 
@@ -38,12 +48,17 @@ func Connect(address string, timeout time.Duration) (interfaces.TransportConnect
 
 // ConnectContext dials a cleartext FramedTCPSocket honoring ctx cancellation and timeout.
 func ConnectContext(ctx context.Context, address string, timeout time.Duration) (interfaces.TransportConnection, error) {
+	return ConnectContextWithKeepAlive(ctx, address, timeout, defaultKeepAlivePeriod())
+}
+
+// ConnectContextWithKeepAlive dials a cleartext FramedTCPSocket with explicit OS TCP keepalive.
+func ConnectContextWithKeepAlive(ctx context.Context, address string, timeout, keepAlivePeriod time.Duration) (interfaces.TransportConnection, error) {
 	dialer := &net.Dialer{Timeout: timeout}
 	conn, err := dialer.DialContext(ctx, "tcp", address)
 	if err != nil {
 		return nil, err
 	}
-	return wrapTCP(conn, timeout), nil
+	return wrapTCP(conn, timeout, keepAlivePeriod), nil
 }
 
 // -----------------------------------------------------------------------------
@@ -57,6 +72,11 @@ func ConnectTLS(address string, timeout time.Duration, certFile, keyFile, caFile
 
 // ConnectTLSContext dials a TLS-wrapped FramedTCPSocket honoring ctx cancellation and timeout.
 func ConnectTLSContext(ctx context.Context, address string, timeout time.Duration, certFile, keyFile, caFile, serverName string, skipVerify bool) (interfaces.TransportConnection, error) {
+	return ConnectTLSContextWithKeepAlive(ctx, address, timeout, defaultKeepAlivePeriod(), certFile, keyFile, caFile, serverName, skipVerify)
+}
+
+// ConnectTLSContextWithKeepAlive dials a TLS-wrapped FramedTCPSocket with explicit OS TCP keepalive.
+func ConnectTLSContextWithKeepAlive(ctx context.Context, address string, timeout, keepAlivePeriod time.Duration, certFile, keyFile, caFile, serverName string, skipVerify bool) (interfaces.TransportConnection, error) {
 	if (certFile != "") != (keyFile != "") {
 		return nil, fmt.Errorf("TLS client requires both certFile and keyFile when client certificate is configured")
 	}
@@ -99,7 +119,7 @@ func ConnectTLSContext(ctx context.Context, address string, timeout time.Duratio
 		return nil, err
 	}
 
-	socket := wrapTCP(rawConn, timeout)
+	socket := wrapTCP(rawConn, timeout, keepAlivePeriod)
 	if framed, ok := socket.(*FramedTCPSocket); ok {
 		framed.IsTLS = true
 		if tlsConn, ok := rawConn.(*tls.Conn); ok {
@@ -109,13 +129,17 @@ func ConnectTLSContext(ctx context.Context, address string, timeout time.Duratio
 	return socket, nil
 }
 
-func wrapTCP(conn net.Conn, timeout time.Duration) interfaces.TransportConnection {
+func wrapTCP(conn net.Conn, timeout, keepAlivePeriod time.Duration) interfaces.TransportConnection {
 	// Note: We deliberately use the 'timeout' for both connection AND subsequent read/writes
 	socket := NewFramedTCPSocket(conn, timeout)
 
+	if keepAlivePeriod <= 0 {
+		keepAlivePeriod = models.LocalTCPKeepAlivePeriod
+	}
+
 	// Apply TCP Optimizations
-	// 1. KeepAlive (detect dead peers)
-	_ = socket.SetKeepAlive(30 * time.Second)
+	// 1. KeepAlive (detect dead peers: 30s local, 15s Docker)
+	_ = socket.SetKeepAlive(keepAlivePeriod)
 
 	// 2. NoDelay (Disable Nagle's algorithm for lower latency)
 	_ = socket.SetNoDelay(true)

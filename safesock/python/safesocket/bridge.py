@@ -4,15 +4,18 @@
 """
 ESSENTIAL PROCESS:
 Loads the libsafesocket shared library (.dylib, .so, .dll), binds C ABI function
-signatures via ctypes, and provides thread-local error extraction helpers.
+signatures via ctypes once at cold import time, computes capability flags, and
+provides thread-local error extraction helpers.
 
 DATA FLOW:
-1. Input: LIBSAFESOCKET_PATH environment variable or standard workspace library paths.
-2. Logic: Locates the compiled CGO shared library and configures argtypes/restype.
-3. Output: Shared ctypes CDLL instance and get_last_error helper.
+1. Input: LIBSAFESOCKET_PATH environment variable or standard workspace/home library paths.
+2. Logic: Locates the compiled CGO shared library, configures argtypes/restype, and caches
+   exported C ABI capability flags so hot-path I/O performs zero hasattr checks.
+3. Output: Shared ctypes CDLL instance, capability booleans, and get_last_error helper.
 
 KEY PARAMETERS:
 - lib: Loaded ctypes CDLL handle for libsafesocket.
+- HAS_CREATE_WITH_TLS / HAS_SEND_EX / HAS_RECEIVE_ALLOC: Cold-path capability flags.
 """
 
 from ctypes import (
@@ -29,6 +32,7 @@ from os.path import (
     abspath as osPathAbspath,
     dirname as osPathDirname,
     exists as osPathExists,
+    expanduser as osPathExpanduser,
     join as osPathJoin,
 )
 from sys import platform as sysPlatform
@@ -41,6 +45,7 @@ _search_paths = [
     osPathJoin(_base_path, ".."),
     osPathJoin(_base_path, "../../libsafesocket"),
     osPathJoin(_base_path, "../../../safesock/libsafesocket"),
+    osPathExpanduser("~/.bastien/lib"),
 ]
 
 _lib_name = "libsafesocket"
@@ -67,6 +72,16 @@ if not _lib_path:
 
 lib = ctypesCDLL(_lib_path)
 
+HAS_ABI_VERSION = hasattr(lib, "SafeSocket_GetABIVersion")
+HAS_CREATE_WITH_TLS = hasattr(lib, "SafeSocket_CreateWithTLS")
+HAS_SET_TELEMETRY = hasattr(lib, "SafeSocket_SetTelemetryEnabled")
+HAS_SEND_EX = hasattr(lib, "SafeSocket_SendEx")
+HAS_RECEIVE_ALLOC = hasattr(lib, "SafeSocket_ReceiveAlloc") and hasattr(lib, "SafeSocket_FreeBuffer")
+
+if HAS_ABI_VERSION:
+    lib.SafeSocket_GetABIVersion.argtypes = []
+    lib.SafeSocket_GetABIVersion.restype = ctypesCInt32
+
 lib.SafeSocket_Create.argtypes = [ctypesCCharP, ctypesCCharP, ctypesCCharP, ctypesCCharP, ctypesCInt]
 lib.SafeSocket_Create.restype = ctypesCInt32
 
@@ -82,7 +97,7 @@ lib.SafeSocket_CreateExtended.argtypes = [
 ]
 lib.SafeSocket_CreateExtended.restype = ctypesCInt32
 
-if hasattr(lib, "SafeSocket_CreateWithTLS"):
+if HAS_CREATE_WITH_TLS:
     lib.SafeSocket_CreateWithTLS.argtypes = [
         ctypesCCharP,
         ctypesCCharP,
@@ -100,7 +115,7 @@ if hasattr(lib, "SafeSocket_CreateWithTLS"):
     ]
     lib.SafeSocket_CreateWithTLS.restype = ctypesCInt32
 
-if hasattr(lib, "SafeSocket_SetTelemetryEnabled"):
+if HAS_SET_TELEMETRY:
     lib.SafeSocket_SetTelemetryEnabled.argtypes = [ctypesCInt]
     lib.SafeSocket_SetTelemetryEnabled.restype = None
 
@@ -113,7 +128,7 @@ lib.SafeSocket_Close.restype = ctypesCInt32
 lib.SafeSocket_Send.argtypes = [ctypesCInt32, ctypesPOINTER(ctypesCUbyte), ctypesCInt]
 lib.SafeSocket_Send.restype = ctypesCInt32
 
-if hasattr(lib, "SafeSocket_SendEx"):
+if HAS_SEND_EX:
     lib.SafeSocket_SendEx.argtypes = [
         ctypesCInt32,
         ctypesPOINTER(ctypesCUbyte),
@@ -125,6 +140,12 @@ if hasattr(lib, "SafeSocket_SendEx"):
 
 lib.SafeSocket_Receive.argtypes = [ctypesCInt32, ctypesPOINTER(ctypesCUbyte), ctypesCInt]
 lib.SafeSocket_Receive.restype = ctypesCInt32
+
+if HAS_RECEIVE_ALLOC:
+    lib.SafeSocket_ReceiveAlloc.argtypes = [ctypesCInt32, ctypesPOINTER(ctypesPOINTER(ctypesCUbyte))]
+    lib.SafeSocket_ReceiveAlloc.restype = ctypesCInt32
+    lib.SafeSocket_FreeBuffer.argtypes = [ctypesPOINTER(ctypesCUbyte)]
+    lib.SafeSocket_FreeBuffer.restype = None
 
 lib.SafeSocket_Listen.argtypes = [ctypesCInt32]
 lib.SafeSocket_Listen.restype = ctypesCInt32
