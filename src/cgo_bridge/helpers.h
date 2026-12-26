@@ -4,8 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-extern char* last_socket_error;
-
+char* get_socket_error(void);
 void set_socket_error(const char* err);
+void free_socket_error(char* ptr);
 
 #endif

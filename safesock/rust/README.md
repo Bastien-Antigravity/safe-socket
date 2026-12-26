@@ -1,6 +1,6 @@
 # SafeSocket Rust SDK
 
-A safe, idiomatic Rust wrapper for the `safe-socket` ecosystem.
+A safe, idiomatic Rust wrapper for the `safe-socket` C ABI v1 (`libsafesocket`).
 
 ## Usage
 
@@ -8,32 +8,27 @@ A safe, idiomatic Rust wrapper for the `safe-socket` ecosystem.
 use safesocket::{SafeSocket, SocketConfig};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let lib_path = "../../libsafesocket/libsafesocket.so"; // adjust extension
-    
-    // Initialize
-    let mut sock = SafeSocket::new(
-        "tcp-hello", 
-        "localhost:8080", 
-        None, 
-        "client", 
-        true, 
-        lib_path
+    let lib_path = "../../libsafesocket/libsafesocket.so"; // or set LIBSAFESOCKET_PATH
+
+    let sock = SafeSocket::new(
+        "tcp-hello:my-rust-client",
+        "127.0.0.1:8080",
+        Some(SocketConfig::default()),
+        "client",
+        true,
+        lib_path,
     )?;
 
-    // Send/Receive
     sock.send(b"Hello from Rust")?;
-    let data = sock.receive(1024)?;
-    println!("Received: {:?}", data);
+    let data = sock.receive_alloc()?; // or sock.receive(0) for dynamic ReceiveAlloc
+    println!("Received {} bytes", data.len());
 
     Ok(())
 }
 ```
 
-## Setup
+## Testing
 
-Add the following to your `Cargo.toml`:
-
-```toml
-[dependencies]
-safesocket = { path = "../safesock/rust" }
+```bash
+LIBSAFESOCKET_PATH="$PWD/../libsafesocket/libsafesocket.dylib" cargo test --locked
 ```

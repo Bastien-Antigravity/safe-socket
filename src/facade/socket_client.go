@@ -1,28 +1,60 @@
 package facade
 
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Implements the interfaces.ClientSocket and interfaces.Socket contracts for
+// client-side transport management, TLS/TCP/UDP/SHM setup, protocol handshakes,
+// and thread-safe data sending and receiving.
+//
+// DATA FLOW:
+// 1. Input: Target endpoint address, SocketProfile, and SocketConfig.
+// 2. Logic: Dials transport once, runs protocol handshake, decorates with heartbeat
+//    and telemetry wrappers only when enabled, and manages I/O. (Retries belong in conn_manager.)
+// 3. Output: Transmits and receives framed payloads across established streams.
+//
+// KEY PARAMETERS:
+// - Profile: Socket profile configuring transport type and handshake protocol.
+// - Config: Client configuration specifying timeouts, deadlines, logger, and certificates.
+// =============================================================================
+
 import (
+	"context"
 	"errors"
 	"fmt"
-	"math/rand"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Bastien-Antigravity/safe-socket/src/interfaces"
 	"github.com/Bastien-Antigravity/safe-socket/src/models"
 	"github.com/Bastien-Antigravity/safe-socket/src/protocols"
 	"github.com/Bastien-Antigravity/safe-socket/src/transports"
-	"sync"
+	"github.com/Bastien-Antigravity/safe-socket/src/utils"
 )
 
-// SocketClient implements the interfaces.Socket interface for Client-side operations.
-// It handles establishing connections (Open), sending/receiving data, and protocol handshakes.
+type clientState uint8
+
+const (
+	stateClosed clientState = iota
+	stateOpening
+	stateOpen
+	stateClosing
+)
+
+// SocketClient implements interfaces.ClientSocket and interfaces.Socket for Client-side operations.
+// It enforces a deterministic CLOSED -> OPENING -> OPEN -> CLOSING -> CLOSED lifecycle under mu
+// while keeping steady-state Send/Write/Read/Receive lock-free via atomic.Pointer.
 // Server-side methods (Listen, Accept) will return errors.
 type SocketClient struct {
-	Profile   interfaces.SocketProfile
-	Config    models.SocketConfig
-	transport interfaces.TransportConnection
-	Logger    interfaces.Logger
-	mu        sync.RWMutex
+	Profile         interfaces.SocketProfile
+	Config          models.SocketConfig
+	Logger          interfaces.Logger
+	activeTransport atomic.Pointer[interfaces.TransportConnection]
+	mu              sync.Mutex
+	state           clientState
+	dialCancel      context.CancelFunc
+	closeDone       chan struct{}
 }
 
 // -----------------------------------------------------------------------------
@@ -31,173 +63,190 @@ func NewSocketClient(p interfaces.SocketProfile, c models.SocketConfig) *SocketC
 	return &SocketClient{
 		Profile: p,
 		Config:  c,
+		Logger:  interfaces.EnsureSafeLogger(c.Logger),
 	}
 }
 
 // -----------------------------------------------------------------------------
 
-// Open establishes the connection using the configured transport and protocol.
-// If MaxRetries > 0, it will attempt reconnection on failure.
+// Open establishes a single connection attempt using the configured transport and protocol.
+// Concurrent Open() calls fail fast; Close() invoked mid-Open cancels the dial context and
+// tears down any late connection before returning.
 func (c *SocketClient) Open() error {
 	c.mu.Lock()
-	if c.transport != nil {
+	if c.state != stateClosed {
 		c.mu.Unlock()
 		return errors.New("socket already open")
 	}
+	profile := c.Profile
+	cfg := c.Config
+	logger := interfaces.EnsureSafeLogger(c.Logger)
+	dialCtx, dialCancel := context.WithCancel(context.Background())
+	c.state = stateOpening
+	c.dialCancel = dialCancel
 	c.mu.Unlock()
 
-	retries := 0
-	currentInterval := c.Config.RetryInterval
-	if currentInterval <= 0 {
-		currentInterval = 500 * time.Millisecond
-	}
+	conn, err := c.openTransport(dialCtx, profile, cfg, logger)
 
-	for {
-		err := c.attemptOpen()
-		if err == nil {
-			return nil
-		}
-
-		// Check if we should retry
-		if c.Config.MaxRetries == 0 || (c.Config.MaxRetries > 0 && retries >= c.Config.MaxRetries) {
-			return fmt.Errorf("failed to open socket after %d attempts: %w", retries+1, err)
-		}
-
-		retries++
-		if c.Logger != nil {
-			c.Logger.Warning(fmt.Sprintf("Socket open failed: %v. Retrying in %v (Attempt %d/%d)...", err, currentInterval, retries, c.Config.MaxRetries))
-		}
-
-		time.Sleep(currentInterval)
-
-		// Exponential Backoff with Jitter (FEAT-005)
-		// Max interval capped at 30s
-		nextInterval := float64(currentInterval) * 1.5
-		if nextInterval > float64(30*time.Second) {
-			nextInterval = float64(30 * time.Second)
-		}
-		// Apply 20% jitter
-		jitter := (rand.Float64() * 0.4) - 0.2 // -20% to +20%
-		currentInterval = time.Duration(nextInterval * (1 + jitter))
-	}
-}
-
-func (c *SocketClient) attemptOpen() error {
-	// 1. Create Transport & Connect
-	var conn interfaces.TransportConnection
-	var err error
-
-	// Connect Timeout (Dial)
-	connectTimeout := time.Duration(c.Profile.GetConnectTimeout()) * time.Millisecond
-	if connectTimeout == 0 {
-		connectTimeout = 5 * time.Second
-	}
-
-	// Idle Timeout (Read/Write)
-	// If Config.Deadline is set (even to 0), we use it as the Idle Timeout.
-	idleTimeout := connectTimeout
-	if c.Config.Deadline >= 0 {
-		idleTimeout = c.Config.Deadline
-	}
-
-	switch c.Profile.GetTransport() {
-	case interfaces.TransportTLS:
-		conn, err = transports.ConnectTLS(c.Profile.GetAddress(), idleTimeout, c.Config.CertFile, c.Config.KeyFile, c.Config.CAFile, c.Config.ServerName, c.Config.InsecureSkipVerify)
-	case interfaces.TransportFramedTCP:
-		conn, err = transports.Connect(c.Profile.GetAddress(), idleTimeout)
-	case interfaces.TransportShm:
-		conn, err = transports.ConnectShm(c.Profile.GetName(), idleTimeout)
-	case interfaces.TransportUDP:
-		conn, err = transports.ConnectUDP(c.Profile.GetAddress(), idleTimeout)
-	default:
-		return errors.New("unsupported transport type")
-	}
+	c.mu.Lock()
+	c.dialCancel = nil
+	dialCancel()
 
 	if err != nil {
+		closeDone := c.closeDone
+		c.state = stateClosed
+		c.closeDone = nil
+		c.mu.Unlock()
+		if closeDone != nil {
+			close(closeDone)
+		}
 		return err
 	}
 
-	// 1b. Apply Reliability Layer if requested (UDP only)
-	if c.Config.Reliable && c.Profile.GetTransport() == interfaces.TransportUDP {
-		conn = NewReliableConnection(conn)
-	}
-
-	// 2. Encapsulation / Handshake Logic
-	if c.Profile.GetTransport() == interfaces.TransportUDP &&
-		c.Profile.GetProtocol() == interfaces.ProtocolHello {
-		conn = NewEnvelopedConnection(conn, c.Profile, c.Config)
-	} else if c.Profile.GetProtocol() != "" && c.Profile.GetProtocol() != interfaces.ProtocolNone {
-		proto := protocols.NewHelloProtocol()
-		if err := proto.Initiate(conn, c.Profile, c.Config); err != nil {
-			_ = conn.Close()
-			return err
+	if c.state == stateClosing {
+		closeDone := c.closeDone
+		c.state = stateClosed
+		c.closeDone = nil
+		c.mu.Unlock()
+		_ = conn.Close()
+		if closeDone != nil {
+			close(closeDone)
 		}
+		return errors.New("socket closed during open")
 	}
 
-	// 3. Heartbeat Optimization & Safety Ratio
-	heartbeatInterval := c.Config.HeartbeatInterval
-	if heartbeatInterval == 0 {
-		heartbeatInterval = time.Duration(float64(idleTimeout) / 2.5)
-	} else if idleTimeout > 0 && float64(heartbeatInterval)*2.5 > float64(idleTimeout) {
-		// If user provided an unsafe heartbeat (too close to deadline), adjust it
-		newHeartbeat := time.Duration(float64(idleTimeout) / 2.5)
-		if c.Logger != nil {
-			c.Logger.Warning(fmt.Sprintf("User HeartbeatInterval (%v) is too close to IdleTimeout (%v). Adjusting to safety ratio: %v",
-				heartbeatInterval, idleTimeout, newHeartbeat))
-		}
-		heartbeatInterval = newHeartbeat
-	}
-
-	// Threshold Check (Network: 300ms, Local: 150ms, SHM: 50ms)
-	threshold := 300 * time.Millisecond
-	addr := c.Profile.GetAddress()
-	isLocal := strings.Contains(addr, "127.0.0.1") || strings.Contains(addr, "localhost")
-	isShm := c.Profile.GetTransport() == interfaces.TransportShm
-
-	if isShm {
-		threshold = 50 * time.Millisecond
-	} else if isLocal {
-		threshold = 150 * time.Millisecond
-	}
-
-	if idleTimeout > 0 && idleTimeout < threshold {
-		heartbeatInterval = 0 // Disabled
-	}
-
-	c.mu.Lock()
-	c.transport = NewHeartbeatConnection(conn, heartbeatInterval)
+	c.activeTransport.Store(&conn)
+	c.state = stateOpen
 	c.mu.Unlock()
 	return nil
 }
 
-// -----------------------------------------------------------------------------
+func (c *SocketClient) openTransport(ctx context.Context, profile interfaces.SocketProfile, cfg models.SocketConfig, logger interfaces.Logger) (interfaces.TransportConnection, error) {
+	if profile == nil {
+		return nil, errors.New("socket profile is required")
+	}
+
+	var conn interfaces.TransportConnection
+	var err error
+
+	profileName := profile.GetName()
+	addr := profile.GetAddress()
+	transport := profile.GetTransport()
+	isLocal := transport == interfaces.TransportShm || utils.GetMachineDetector().IsLocalAddress(addr)
+
+	resolved := models.ResolveRuntimeConfig(
+		string(transport),
+		"client",
+		profile.GetConnectTimeout(),
+		isLocal,
+		models.ResolveIsDocker(cfg),
+		cfg,
+	)
+
+	switch transport {
+	case interfaces.TransportTLS:
+		tlsMode, modeErr := utils.ValidateTLSMode(cfg.TLSMode)
+		if modeErr != nil {
+			return nil, modeErr
+		}
+
+		certTrimmed := strings.TrimSpace(cfg.CertFile)
+		keyTrimmed := strings.TrimSpace(cfg.KeyFile)
+		caTrimmed := strings.TrimSpace(cfg.CAFile)
+		certExists := utils.FileExists(certTrimmed)
+		keyExists := utils.FileExists(keyTrimmed)
+		caExists := utils.FileExists(caTrimmed)
+
+		if (certTrimmed != "" || keyTrimmed != "") && (certExists != keyExists) {
+			return nil, fmt.Errorf("partial client TLS credentials: both certFile and keyFile must exist (%s, %s)", certTrimmed, keyTrimmed)
+		}
+
+		missingAllCreds := !caExists && !certExists && !cfg.InsecureSkipVerify
+		if missingAllCreds {
+			if cfg.IsAutoProfile && (tlsMode == "auto" || tlsMode == "remote_only") && isLocal {
+				// Same-machine unprovisioned dev fallback: plaintext permitted strictly for local peers.
+				logger.Debug("SocketClient [%s] local target %s using plaintext fallback (TLS certs unprovisioned in mode %q)", profileName, addr, tlsMode)
+				conn, err = transports.ConnectContextWithKeepAlive(ctx, addr, resolved.ConnectTimeout, resolved.KeepAlivePeriod)
+			} else if !isLocal && tlsMode != "disabled" {
+				return nil, fmt.Errorf("%w: target %s in mode %q", utils.ErrTLSCredentialsRequired, addr, tlsMode)
+			} else {
+				conn, err = transports.ConnectTLSContextWithKeepAlive(ctx, addr, resolved.ConnectTimeout, resolved.KeepAlivePeriod, cfg.CertFile, cfg.KeyFile, cfg.CAFile, cfg.ServerName, cfg.InsecureSkipVerify)
+			}
+		} else {
+			conn, err = transports.ConnectTLSContextWithKeepAlive(ctx, addr, resolved.ConnectTimeout, resolved.KeepAlivePeriod, cfg.CertFile, cfg.KeyFile, cfg.CAFile, cfg.ServerName, cfg.InsecureSkipVerify)
+		}
+	case interfaces.TransportFramedTCP:
+		conn, err = transports.ConnectContextWithKeepAlive(ctx, addr, resolved.ConnectTimeout, resolved.KeepAlivePeriod)
+	case interfaces.TransportShm:
+		conn, err = transports.ConnectShmWithPerm(addr, resolved.ConnectTimeout, cfg.ShmPerm)
+	case interfaces.TransportUDP:
+		conn, err = transports.ConnectUDP(addr, resolved.ConnectTimeout)
+	default:
+		return nil, errors.New("unsupported transport type")
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	// Apply runtime idle timeout after dial (preserving connectTimeout for the dial itself)
+	_ = conn.SetIdleTimeout(resolved.IdleTimeout)
+
+	// Apply Reliability Layer if requested (UDP only)
+	if cfg.Reliable && transport == interfaces.TransportUDP {
+		conn = NewReliableConnection(conn)
+	}
+
+	// Encapsulation / Handshake Logic
+	if transport == interfaces.TransportUDP && profile.GetProtocol() == interfaces.ProtocolHello {
+		conn = NewEnvelopedConnection(conn, profile, cfg)
+	} else if profile.GetProtocol() != "" && profile.GetProtocol() != interfaces.ProtocolNone {
+		proto := protocols.NewHelloProtocol()
+		if err := proto.Initiate(conn, profile, cfg); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		logger.Logon("SocketClient [%s] connected to %s (transport=%s)", profileName, addr, transport)
+	}
+
+	if resolved.AdjustedUnsafeHeartbeat {
+		logger.Warning("SocketClient [%s] HeartbeatInterval (%v) is too close to IdleTimeout (%v); adjusted to %v",
+			profileName, resolved.RequestedHeartbeat, resolved.IdleTimeout, resolved.HeartbeatInterval)
+	}
+
+	hbConn := WrapConnectionWithHeartbeat(conn, resolved.HeartbeatInterval, resolved.MinHeartbeatThreshold)
+	trackedConn := WrapConnectionWithTelemetry(
+		hbConn,
+		"client",
+		string(transport),
+		profileName,
+		"",
+		"",
+		addr,
+	)
+
+	return trackedConn, nil
+}
 
 // -----------------------------------------------------------------------------
 
 // Send writes the raw data to the transport.
 func (c *SocketClient) Send(data []byte) error {
-	c.mu.RLock()
-	tr := c.transport
-	c.mu.RUnlock()
-
-	if tr == nil {
+	trPtr := c.activeTransport.Load()
+	if trPtr == nil {
 		return errors.New("socket not open")
 	}
-	_, err := tr.Write(data)
+	_, err := (*trPtr).Write(data)
 	return err
 }
 
 // Write implements the io.Writer interface in logger.
 func (c *SocketClient) Write(data []byte) (int, error) {
-	c.mu.RLock()
-	tr := c.transport
-	c.mu.RUnlock()
-
-	if tr == nil {
+	trPtr := c.activeTransport.Load()
+	if trPtr == nil {
 		return 0, errors.New("socket not open")
 	}
-	n, err := tr.Write(data)
-	return n, err
+	return (*trPtr).Write(data)
 }
 
 // -----------------------------------------------------------------------------
@@ -205,104 +254,192 @@ func (c *SocketClient) Write(data []byte) (int, error) {
 // Receive reads from the transport into a newly allocated buffer.
 // It returns the data read and any error encountered.
 func (c *SocketClient) Receive() ([]byte, error) {
-	c.mu.RLock()
-	tr := c.transport
-	c.mu.RUnlock()
-
-	if tr == nil {
+	trPtr := c.activeTransport.Load()
+	if trPtr == nil {
 		return nil, errors.New("socket not open")
 	}
-	return tr.ReadMessage()
+	return (*trPtr).ReadMessage()
+}
+
+// ReadMessage aliases Receive to satisfy interfaces.ClientSocket and mirror TransportConnection.
+func (c *SocketClient) ReadMessage() ([]byte, error) {
+	return c.Receive()
+}
+
+// ReadMessageBounded reads a complete frame bounded by maxBytes before allocation where supported.
+func (c *SocketClient) ReadMessageBounded(maxBytes int) ([]byte, error) {
+	trPtr := c.activeTransport.Load()
+	if trPtr == nil {
+		return nil, errors.New("socket not open")
+	}
+	if bounded, ok := (*trPtr).(interfaces.BoundedMessageReader); ok {
+		return bounded.ReadMessageBounded(maxBytes)
+	}
+	return (*trPtr).ReadMessage()
 }
 
 // Read reads from the transport into the provided buffer (io.Reader compliance).
 func (c *SocketClient) Read(p []byte) (int, error) {
-	c.mu.RLock()
-	tr := c.transport
-	c.mu.RUnlock()
-
-	if tr == nil {
+	trPtr := c.activeTransport.Load()
+	if trPtr == nil {
 		return 0, errors.New("socket not open")
 	}
-	return tr.Read(p)
+	return (*trPtr).Read(p)
 }
 
 // -----------------------------------------------------------------------------
 
 func (c *SocketClient) Close() error {
 	c.mu.Lock()
-	tr := c.transport
-	c.transport = nil
-	c.mu.Unlock()
+	switch c.state {
+	case stateClosed:
+		c.mu.Unlock()
+		return nil
+	case stateOpening:
+		c.state = stateClosing
+		if c.closeDone == nil {
+			c.closeDone = make(chan struct{})
+		}
+		waitCh := c.closeDone
+		cancel := c.dialCancel
+		c.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		<-waitCh
+		return nil
+	case stateClosing:
+		waitCh := c.closeDone
+		c.mu.Unlock()
+		if waitCh != nil {
+			<-waitCh
+		}
+		return nil
+	default:
+		// stateOpen
+		c.state = stateClosing
+		closeDone := make(chan struct{})
+		c.closeDone = closeDone
+		trPtr := c.activeTransport.Swap(nil)
+		profile := c.Profile
+		logger := interfaces.EnsureSafeLogger(c.Logger)
+		c.mu.Unlock()
 
-	if tr != nil {
-		return tr.Close()
+		var err error
+		if trPtr != nil {
+			err = (*trPtr).Close()
+			if profile != nil && profile.GetProtocol() == interfaces.ProtocolHello {
+				logger.Logout("SocketClient [%s] disconnected from %s", profile.GetName(), profile.GetAddress())
+			}
+		}
+
+		c.mu.Lock()
+		c.state = stateClosed
+		c.closeDone = nil
+		c.mu.Unlock()
+		close(closeDone)
+		return err
 	}
-	return nil
 }
 
 // -----------------------------------------------------------------------------
 
 // SetDeadline sets the read and write deadlines associated with the connection.
 func (c *SocketClient) SetDeadline(t time.Time) error {
-	c.mu.RLock()
-	tr := c.transport
-	c.mu.RUnlock()
-
-	if tr == nil {
+	trPtr := c.activeTransport.Load()
+	if trPtr == nil {
 		return errors.New("socket not open")
 	}
-	return tr.SetDeadline(t)
+	return (*trPtr).SetDeadline(t)
 }
 
 // -----------------------------------------------------------------------------
 
 // SetReadDeadline sets the deadline for future Read calls.
 func (c *SocketClient) SetReadDeadline(t time.Time) error {
-	c.mu.RLock()
-	tr := c.transport
-	c.mu.RUnlock()
-
-	if tr == nil {
+	trPtr := c.activeTransport.Load()
+	if trPtr == nil {
 		return errors.New("socket not open")
 	}
-	return tr.SetReadDeadline(t)
+	return (*trPtr).SetReadDeadline(t)
 }
 
 // -----------------------------------------------------------------------------
 
 // SetWriteDeadline sets the deadline for future Write calls.
 func (c *SocketClient) SetWriteDeadline(t time.Time) error {
-	c.mu.RLock()
-	tr := c.transport
-	c.mu.RUnlock()
-
-	if tr == nil {
+	trPtr := c.activeTransport.Load()
+	if trPtr == nil {
 		return errors.New("socket not open")
 	}
-	return tr.SetWriteDeadline(t)
+	return (*trPtr).SetWriteDeadline(t)
 }
 
 // -----------------------------------------------------------------------------
 
+func containsHeartbeat(conn interfaces.TransportConnection) bool {
+	for conn != nil {
+		switch w := conn.(type) {
+		case *HeartbeatConnection:
+			return true
+		case *TelemetryConnection:
+			conn = w.TransportConnection
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 // SetIdleTimeout updates the internal idle timeout and refreshes the current deadline.
+// If transitioning from infinite wait (no HeartbeatConnection wrapper) to a positive
+// idle timeout with heartbeats enabled, dynamically attaches HeartbeatConnection.
 func (c *SocketClient) SetIdleTimeout(d time.Duration) error {
 	c.mu.Lock()
 	c.Config.Deadline = d
-	tr := c.transport
+	c.Config.DisableTimeout = d <= 0
+	trPtr := c.activeTransport.Load()
+	if trPtr == nil || c.state != stateOpen {
+		c.mu.Unlock()
+		return nil
+	}
+
+	active := *trPtr
+	if d > 0 && c.Profile != nil && c.Config.HeartbeatInterval >= 0 && !containsHeartbeat(active) {
+		transport := c.Profile.GetTransport()
+		isLocal := transport == interfaces.TransportShm || utils.GetMachineDetector().IsLocalAddress(c.Profile.GetAddress())
+		resolved := models.ResolveRuntimeConfig(
+			string(transport),
+			"client",
+			c.Profile.GetConnectTimeout(),
+			isLocal,
+			models.ResolveIsDocker(c.Config),
+			c.Config,
+		)
+		if resolved.HeartbeatInterval > 0 {
+			if err := active.SetIdleTimeout(d); err != nil {
+				c.mu.Unlock()
+				return err
+			}
+			wrapped := WrapConnectionWithHeartbeat(active, resolved.HeartbeatInterval, resolved.MinHeartbeatThreshold)
+			c.activeTransport.Store(&wrapped)
+			c.mu.Unlock()
+			return nil
+		}
+	}
 	c.mu.Unlock()
 
-	if tr != nil {
-		return tr.SetIdleTimeout(d)
-	}
-	return nil
+	return active.SetIdleTimeout(d)
 }
 
 // -----------------------------------------------------------------------------
 
-// Bind logger to safe-socket
+// SetLogger binds a non-owning 11-level logger to this SocketClient.
 func (c *SocketClient) SetLogger(logger interfaces.Logger) {
-	c.Logger = logger
+	c.mu.Lock()
+	c.Logger = interfaces.EnsureSafeLogger(logger)
+	c.Config.Logger = c.Logger
+	c.mu.Unlock()
 }
 
 // -----------------------------------------------------------------------------

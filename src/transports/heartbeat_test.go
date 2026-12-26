@@ -1,5 +1,18 @@
 package transports
 
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Unit tests verifying framed TCP heartbeat (ping/pong) transmission and consumption.
+//
+// DATA FLOW:
+// 1. Input: Zero-length heartbeat frames (length header = 0).
+// 2. Logic: Asserts that transport skips empty heartbeat frames and returns actual data.
+// 3. Output: Pass/fail unit test assertions.
+//
+// KEY PARAMETERS:
+// - t: Testing handle.
+// =============================================================================
+
 import (
 	"encoding/binary"
 	"net"
@@ -65,12 +78,18 @@ func TestFramedTCPHeartbeatRead(t *testing.T) {
 
 func TestFramedTCPHeartbeatReadMessage(t *testing.T) {
 	// Similar test for ReadMessage
-	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Failed to listen: %v", err)
+	}
 	defer func() { _ = ln.Close() }()
 	addr := ln.Addr().String()
 
 	go func() {
-		conn, _ := ln.Accept()
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
 		defer func() { _ = conn.Close() }()
 
 		hb := make([]byte, 4)

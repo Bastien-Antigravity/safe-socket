@@ -1,17 +1,10 @@
 # Architecture: Python SDK
 
-The Python SDK acts as a robust FFI layer over the Go-based `libsafesocket` shared library.
+The Python SDK acts as a lean, memory-safe FFI layer over the Go-based `libsafesocket` shared library (`SAFE_SOCKET_ABI_VERSION = 1`).
 
 ## Design Patterns
 
-- **Handle-based Lifecycle**: The `SafeSocket` and `SafeSocketConnection` classes manage an `int32` handle registered in the Go bridge. They ensure `SafeSocket_Close` is called via the `__exit__` context manager or the `close()` method.
-- **ctypes Mapping**: Standard `ctypes` mappings are used for all C exports, with aliased functional imports (e.g., `ctypesCDLL`, `ctypesPOINTER`) to distinguish standard actions from local variables.
-- **Memory Safety**: Data is moved between Python and Go using `ctypes.memmove` and `GoBytes`, ensuring safe crossing of the FFI boundary without memory corruption.
-
-## Data Flow
-
-1. Python calls `SafeSocket_Create` or `SafeSocket_CreateExtended`.
-2. The CGO Bridge (`src/cgo_bridge`) initializes the Go socket and registers it in a `sync.Map`.
-3. An integer handle is returned to Python.
-4. Subsequent calls pass this handle back to Go, which retrieves the socket from the registry to perform I/O.
-5. Errors are captured in a thread-safe C global (`last_socket_error`) and retrieved by Python upon failure.
+- **Package Re-Export (`__init__.py`)**: Exposes `SafeSocket`, `SafeSocketConnection`, `SocketConfig`, errors, and `create`/`create_with_config` at top level while preserving `from safesocket import safesocket` compatibility.
+- **Deduplicated Handle Base (`_SafeSocketHandleBase`)**: Both `SafeSocket` and `SafeSocketConnection` inherit common FFI I/O, 3-state `send_with_outcome`, deadline/idle-timeout control, and RAII `__exit__`/`__del__` cleanup from `_SafeSocketHandleBase` in `connection.py`.
+- **Cold-Path Symbol Binding (`bridge.py`)**: Resolves `libsafesocket` (checking `LIBSAFESOCKET_PATH`, local SDK dirs, and `~/.bastien/lib`) and computes boolean capability flags (`HAS_CREATE_WITH_TLS`, `HAS_SEND_EX`, `HAS_RECEIVE_ALLOC`, `HAS_SET_TELEMETRY`) once at import time — zero hot-path `hasattr` checks.
+- **Exact-Size Dynamic Receive (`SafeSocket_ReceiveAlloc`)**: `receive(max_length=0)` (default) calls `SafeSocket_ReceiveAlloc` + `ctypes.string_at` with `try/finally: SafeSocket_FreeBuffer`, supporting frames up to 64 MB without pre-allocating 64 KB buffers; `receive(max_length > 0)` enforces header-bounded reads via `SafeSocket_Receive`.

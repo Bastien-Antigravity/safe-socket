@@ -1,14 +1,29 @@
 package factory
 
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Instantiates and composes Socket instances from profile definitions and runtime configs,
+// automatically selecting optimal transports (SHM vs FramedTCP) and protocol decorators.
+//
+// DATA FLOW:
+// 1. Input: Profile names (tcp-hello, shm, udp-reliable), target addresses, and configs.
+// 2. Logic: Resolves profile specifications, checks machine locality, configures timeouts,
+//    and wraps transport layers with Handshake, Heartbeat, or Reliability facades.
+// 3. Output: Initialized Socket interface ready for listening or client connection.
+//
+// KEY PARAMETERS:
+// - Create: Factory constructor method accepting profile name, address, and config.
+// =============================================================================
+
 import (
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/Bastien-Antigravity/safe-socket/src/facade"
 	"github.com/Bastien-Antigravity/safe-socket/src/interfaces"
 	"github.com/Bastien-Antigravity/safe-socket/src/models"
 	"github.com/Bastien-Antigravity/safe-socket/src/profiles"
+	"github.com/Bastien-Antigravity/safe-socket/src/utils"
 )
 
 const (
@@ -55,18 +70,68 @@ func CreateWithConfig(profileName, address string, config models.SocketConfig, s
 		return nil, err
 	}
 
-	// 1. Determine Identity and Profile Key
-	profileKey := profileName
-	if parts := strings.Split(profileName, ":"); len(parts) > 1 {
-		profileKey = parts[0]
+	p, resolvedCfg, err := prepareProfileAndConfig(profileName, address, config, st, socketType)
+	if err != nil {
+		return nil, err
 	}
 
-	// 2. Determine Timeout
+	if autoConnect {
+		return CreateOpenSocket(p, resolvedCfg, socketType)
+	}
+
+	return CreateSocket(p, resolvedCfg, socketType)
+}
+
+// CreateClient creates a role-segregated ClientSocket using unified hybrid defaults.
+func CreateClient(profileName, address, publicIP string, autoConnect bool) (interfaces.ClientSocket, error) {
+	return CreateClientWithConfig(profileName, address, models.SocketConfig{PublicIP: publicIP}, autoConnect)
+}
+
+// CreateClientWithConfig creates a role-segregated ClientSocket with explicit configuration.
+func CreateClientWithConfig(profileName, address string, config models.SocketConfig, autoConnect bool) (interfaces.ClientSocket, error) {
+	p, resolvedCfg, err := prepareProfileAndConfig(profileName, address, config, interfaces.SocketTypeClient, "client")
+	if err != nil {
+		return nil, err
+	}
+
+	client := facade.NewSocketClient(p, resolvedCfg)
+	if autoConnect {
+		if err := client.Open(); err != nil {
+			return nil, err
+		}
+	}
+	return client, nil
+}
+
+// CreateServer creates a role-segregated ServerSocket using unified hybrid defaults.
+func CreateServer(profileName, address, publicIP string, autoConnect bool) (interfaces.ServerSocket, error) {
+	return CreateServerWithConfig(profileName, address, models.SocketConfig{PublicIP: publicIP}, autoConnect)
+}
+
+// CreateServerWithConfig creates a role-segregated ServerSocket with explicit configuration.
+func CreateServerWithConfig(profileName, address string, config models.SocketConfig, autoConnect bool) (interfaces.ServerSocket, error) {
+	p, resolvedCfg, err := prepareProfileAndConfig(profileName, address, config, interfaces.SocketTypeServer, "server")
+	if err != nil {
+		return nil, err
+	}
+
+	server := facade.NewSocketServer(p, resolvedCfg)
+	if autoConnect {
+		if err := server.Listen(); err != nil {
+			return nil, err
+		}
+	}
+	return server, nil
+}
+
+func prepareProfileAndConfig(profileName, address string, config models.SocketConfig, st interfaces.SocketType, socketType string) (interfaces.SocketProfile, models.SocketConfig, error) {
+	// 1. Determine Identity and Profile Key (zero-alloc Cut preserves colons in identity)
+	profileKey, _, _ := strings.Cut(profileName, ":")
+
+	// 2. Determine Handshake / Connect Timeout
 	timeout := int(config.HandshakeTimeout.Milliseconds())
 	if timeout <= 0 {
-		isLocal := strings.Contains(address, "localhost") ||
-			strings.Contains(address, "127.0.0.1") ||
-			strings.Contains(address, "::1")
+		isLocal := utils.GetMachineDetector().IsLocalAddress(address)
 
 		if strings.HasPrefix(profileKey, "shm") {
 			timeout = DefaultShmHandshakeTimeout
@@ -77,34 +142,103 @@ func CreateWithConfig(profileName, address string, config models.SocketConfig, s
 		}
 	}
 
-	// 3. Apply Defaults to Config for runtime responsiveness
-	if config.Deadline == 0 {
-		config.Deadline = time.Duration(timeout) * time.Millisecond
+	// 3. Apply Unified Hybrid Timeout Defaults (or honor explicit infinite timeout)
+	if config.DisableTimeout || config.Deadline < 0 {
+		config.DisableTimeout = true
+		config.Deadline = 0
+		if config.HeartbeatInterval == 0 {
+			config.HeartbeatInterval = -1
+		}
+	} else if config.Deadline == 0 {
+		defaultDeadline, defaultHB := models.ResolveHybridTimeouts(profileKey, socketType, models.ResolveIsDocker(config))
+		config.Deadline = defaultDeadline
+		if defaultDeadline == 0 {
+			config.DisableTimeout = true
+		}
+		if config.HeartbeatInterval == 0 {
+			config.HeartbeatInterval = defaultHB
+		}
 	}
 
-	p, err := createProfile(profileName, address, st, timeout)
+	if profileKey == "auto" || profileKey == "auto-hello" {
+		config.IsAutoProfile = true
+	}
+
+	// 4. Cold-path TLS mode and verified-identity policy validation
+	if strings.TrimSpace(config.TLSMode) != "" || profileKey == "auto" || profileKey == "auto-hello" || profileKey == "tls" || profileKey == "tls-hello" {
+		normalizedMode, modeErr := utils.ValidateTLSMode(config.TLSMode)
+		if modeErr != nil {
+			return nil, config, modeErr
+		}
+		if strings.TrimSpace(config.TLSMode) != "" {
+			config.TLSMode = normalizedMode
+		}
+	}
+
+	p, err := createProfile(profileName, address, st, timeout, config.TLSMode)
 	if err != nil {
-		return nil, err
+		return nil, config, err
 	}
 
-	if autoConnect {
-		return CreateOpenSocket(p, config, socketType)
+	if config.RequireVerifiedIdentity {
+		tr := p.GetTransport()
+		if tr == interfaces.TransportUDP || tr == interfaces.TransportShm || tr == interfaces.TransportFramedTCP {
+			return nil, config, fmt.Errorf("RequireVerifiedIdentity is not supported for non-TLS transport %q", tr)
+		}
+		if p.GetProtocol() != interfaces.ProtocolHello {
+			return nil, config, fmt.Errorf("RequireVerifiedIdentity requires a hello protocol profile (got %q)", p.GetProtocol())
+		}
+		if utils.NormalizeTLSMode(config.TLSMode) == "disabled" {
+			return nil, config, fmt.Errorf("RequireVerifiedIdentity cannot be combined with TLSMode=disabled")
+		}
 	}
 
-	return CreateSocket(p, config, socketType)
+	return p, config, nil
 }
 
-func createProfile(profileName, address string, st interfaces.SocketType, timeout int) (interfaces.SocketProfile, error) {
+func createProfile(profileName, address string, st interfaces.SocketType, timeout int, tlsMode string) (interfaces.SocketProfile, error) {
 	// 1. Support Compound Names (syntax: "profile:identity")
 	// If no colon is present, identity defaults to an internal fallback in the switch.
-	var identity string
-	profileKey := profileName
-	if parts := strings.Split(profileName, ":"); len(parts) > 1 {
-		profileKey = parts[0]
-		identity = parts[1]
-	}
+	profileKey, identity, _ := strings.Cut(profileName, ":")
 
 	switch profileKey {
+	// Intelligent auto-encryption profile:
+	// - Server: binds dual-mode AutoTLS listener (plaintext local + mTLS remote on one port).
+	// - Client: selects plain TCP for same-machine addresses and mTLS for remote addresses
+	//   (unless overridden by TLSMode = "strict" | "required" | "disabled").
+	case "auto-hello", "auto":
+		if st == interfaces.SocketTypeServer {
+			if identity == "" {
+				identity = "AutoServer-Generic"
+			}
+			return profiles.NewAutoHelloServerProfile(identity, address, timeout), nil
+		}
+
+		mode, err := utils.ValidateTLSMode(tlsMode)
+		if err != nil {
+			return nil, err
+		}
+		useTLS := false
+		switch mode {
+		case "disabled":
+			useTLS = false
+		case "strict", "required":
+			useTLS = true
+		default:
+			useTLS = !utils.GetMachineDetector().IsLocalAddress(address)
+		}
+
+		if !useTLS {
+			if identity == "" {
+				identity = "TcpClient-Generic"
+			}
+			return profiles.NewTcpHelloClientProfile(identity, address, timeout), nil
+		}
+		if identity == "" {
+			identity = "TlsClient-Generic"
+		}
+		return profiles.NewTlsHelloClientProfile(identity, address, timeout), nil
+
 	case "tcp-hello":
 		// Default identities must be non-empty strings for identity-aware transports
 		if identity == "" {
@@ -166,9 +300,15 @@ func createProfile(profileName, address string, st interfaces.SocketType, timeou
 
 	// SHM Support
 	case "shm":
-		return profiles.NewShmProfile(address, timeout), nil // address is path
+		if identity == "" {
+			identity = "ShmRaw-Generic"
+		}
+		return profiles.NewShmProfileWithIdentity(identity, address, timeout), nil
 	case "shm-hello":
-		return profiles.NewShmHelloProfile(address, timeout), nil
+		if identity == "" {
+			identity = "ShmHello-Generic"
+		}
+		return profiles.NewShmHelloProfileWithIdentity(identity, address, timeout), nil
 	default:
 		return nil, fmt.Errorf("unknown profile: %s", profileKey)
 	}
@@ -218,10 +358,10 @@ func CreateSocket(p interfaces.SocketProfile, config models.SocketConfig, socket
 }
 
 func parseSocketType(t string) (interfaces.SocketType, error) {
-	switch t {
-	case "client", "CLIENT":
+	switch strings.ToLower(strings.TrimSpace(t)) {
+	case "client":
 		return interfaces.SocketTypeClient, nil
-	case "server", "SERVER":
+	case "server":
 		return interfaces.SocketTypeServer, nil
 	default:
 		return 0, fmt.Errorf("invalid socket type: %s (expected 'client' or 'server')", t)

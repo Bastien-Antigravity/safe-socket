@@ -1,5 +1,19 @@
 package test
 
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Integration tests verifying deadline timeout enforcement across server-accepted
+// connections and client write operations.
+//
+// DATA FLOW:
+// 1. Input: Sockets configured with strict read/write deadlines.
+// 2. Logic: Blocks on read/write without activity and verifies timeout errors occur.
+// 3. Output: Pass/fail unit test assertions.
+//
+// KEY PARAMETERS:
+// - t: Testing handle.
+// =============================================================================
+
 import (
 	"fmt"
 	"testing"
@@ -13,7 +27,7 @@ import (
 // TestServerConfigDeadline verifies that setting Deadline in SocketConfig
 // enforces a timeout on the accepted connection.
 func TestServerConfigDeadline(t *testing.T) {
-	addr := "127.0.0.1:9050"
+	addr := freeTCPAddr(t)
 
 	// 1. Create Server with Configured Deadline (Short: 200ms)
 	profile := profiles.NewTcpServerProfile("TcpServer", addr, 5000)
@@ -84,7 +98,7 @@ func TestServerConfigDeadline(t *testing.T) {
 
 // TestClientDynamicDeadline verifies client can set deadlines dynamically.
 func TestClientDynamicDeadline(t *testing.T) {
-	addr := "127.0.0.1:9051"
+	addr := freeTCPAddr(t)
 
 	// 1. Setup Server (Explicit 1s deadline to allow for the 500ms test sleep)
 	config := models.SocketConfig{Deadline: 1 * time.Second}
@@ -92,7 +106,10 @@ func TestClientDynamicDeadline(t *testing.T) {
 	defer func() { _ = server.Close() }()
 
 	go func() {
-		conn, _ := server.Accept()
+		conn, err := server.Accept()
+		if err != nil || conn == nil {
+			return
+		}
 		defer func() { _ = conn.Close() }()
 		// Wait 500ms then send
 		time.Sleep(500 * time.Millisecond)
@@ -100,7 +117,10 @@ func TestClientDynamicDeadline(t *testing.T) {
 	}()
 
 	// 2. Setup Client
-	client, _ := factory.Create("tcp", addr, "", "client", true)
+	client, err := factory.Create("tcp", addr, "", "client", true)
+	if err != nil {
+		t.Fatalf("Failed to create client: %v", err)
+	}
 	defer func() { _ = client.Close() }()
 
 	// 3. Set Short Deadline (200ms)
@@ -109,7 +129,7 @@ func TestClientDynamicDeadline(t *testing.T) {
 	}
 
 	// 4. Try Receive - Should Timeout
-	_, err := client.Receive()
+	_, err = client.Receive()
 	if err == nil {
 		t.Fatal("Expected timeout on Receive, got success")
 	}
@@ -143,7 +163,7 @@ func TestClientDynamicDeadline(t *testing.T) {
 
 // TestIdleTimeoutRefresh verifies that sending/receiving data refreshes the deadline.
 func TestIdleTimeoutRefresh(t *testing.T) {
-	addr := "127.0.0.1:9052"
+	addr := freeTCPAddr(t)
 
 	// 1. Setup Server with short idle timeout (300ms)
 	profile := profiles.NewTcpServerProfile("TcpServer", addr, 5000)
@@ -152,19 +172,27 @@ func TestIdleTimeoutRefresh(t *testing.T) {
 		Deadline: 400 * time.Millisecond,
 	}
 
-	server, _ := factory.CreateSocket(profile, config, "server")
-	_ = server.Listen()
+	server, err := factory.CreateSocket(profile, config, "server")
+	if err != nil {
+		t.Fatalf("Failed to create server: %v", err)
+	}
+	if err := server.Listen(); err != nil {
+		t.Fatalf("Failed to listen: %v", err)
+	}
 	defer func() { _ = server.Close() }()
 
 	done := make(chan struct{})
 	go func() {
-		conn, _ := server.Accept()
+		conn, err := server.Accept()
+		if err != nil {
+			return
+		}
 		defer func() { _ = conn.Close() }()
 
 		// Wait 250ms (before timeout), then Read
 		time.Sleep(250 * time.Millisecond)
 		buf := make([]byte, 1024)
-		_, err := conn.Read(buf)
+		_, err = conn.Read(buf)
 		if err != nil {
 			t.Errorf("Server Read failed (unexpected timeout): %v", err)
 		}
@@ -182,7 +210,10 @@ func TestIdleTimeoutRefresh(t *testing.T) {
 	}()
 
 	// 2. Setup Client
-	client, _ := factory.Create("tcp", addr, "", "client", true)
+	client, err := factory.Create("tcp", addr, "", "client", true)
+	if err != nil {
+		t.Fatalf("Failed to create client: %v", err)
+	}
 	defer func() { _ = client.Close() }()
 
 	// 3. Send PINGs to keep it alive

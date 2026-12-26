@@ -1,13 +1,9 @@
 # Architecture: Rust SDK
 
-The Rust SDK provides a memory-safe wrapper around the `libsafesocket` C interface.
+The Rust SDK provides a zero-overhead, memory-safe wrapper around the `libsafesocket` C ABI v1 (`libloading 0.9`).
 
 ## Design Patterns
 
-- **RAII Lifecycle**: The `SafeSocket` struct implements the `Drop` trait. When the socket goes out of scope, it automatically calls `SafeSocket_Close` in the Go bridge.
-- **Dynamic Loading**: Uses the `libloading` crate to load the shared library at runtime. This avoids complex linker configurations and allows for flexible library path resolution.
-- **Safe I/O**: Byte slices (`&[u8]`) are converted to raw pointers only at the FFI boundary, maintaining Rust's safety guarantees throughout the application logic.
-
-## Memory Management
-
-- **Leaked Library Handle**: The `Library` object is leaked (`Box::leak`) upon the first initialization. This is a deliberate choice because the Go runtime cannot be safely unloaded via `dlclose` once initialized; attempting to do so can cause deadlocks or segmentation faults.
+- **Once-Loaded Cached Symbol Table (`LoadedLibrary`)**: `get_or_load_library` loads each library path once into a `OnceLock<Mutex<HashMap<String, &'static LoadedLibrary>>>` and caches all resolved C ABI function pointers (`SafeSocket_CreateWithTLS`, `SafeSocket_SendEx`, `SafeSocket_ReceiveAlloc`, `SafeSocket_FreeBuffer`, etc.) — zero per-call `dlsym` overhead on hot-path `send`/`receive`.
+- **Deduplicated RAII `SocketHandle`**: Both `SafeSocket` and `SafeSocketConnection` compose `SocketHandle`, ensuring idempotent `SafeSocket_Close` on `Drop`, 3-state `send_with_outcome` (`WriteStatus::{Ok, NotSent, DeliveryUnknown}`), and panic-safe `AllocBufferGuard` cleanup on `receive_alloc()` / `receive(0)`.
+- **Safe FFI Boundaries**: Empty slices pass `std::ptr::null()`, negative `max_length` fails fast before allocation, and Go-side `validateCBuffer` enforces pointer, payload-size, and timeout bounds.

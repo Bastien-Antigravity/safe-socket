@@ -1,9 +1,23 @@
 package transports
 
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Unit tests verifying zombie connection detection and idle timeout enforcement.
+//
+// DATA FLOW:
+// 1. Input: Idle network and shared-memory connections.
+// 2. Logic: Asserts that dead/unresponsive sockets are terminated within configured idle timeouts.
+// 3. Output: Pass/fail unit test assertions.
+//
+// KEY PARAMETERS:
+// - t: Testing handle.
+// =============================================================================
+
 import (
 	"net"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -102,6 +116,8 @@ func TestZombieDetection(t *testing.T) {
 		}
 
 		shmServer := NewShmTransport(f2, m, "server", 100*time.Millisecond)
+		atomic.StoreUint64(shmServer.ClientStatus, StatusConnected)
+		atomic.StoreUint64(shmServer.ServerStatus, StatusConnected)
 		_ = shmServer.SetIdleTimeout(0)
 
 		done := make(chan bool, 1)

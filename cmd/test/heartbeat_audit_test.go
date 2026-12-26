@@ -1,7 +1,21 @@
 package test
 
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Integration audit verifying that background heartbeats keep idle connections alive
+// across TCP, UDP, and SHM transports.
+//
+// DATA FLOW:
+// 1. Input: Transports configured with fast heartbeats (100ms) and short idle timeouts (500ms).
+// 2. Logic: Sleeps beyond idle timeout and verifies that connections remain open and active.
+// 3. Output: Pass/fail unit test assertions.
+//
+// KEY PARAMETERS:
+// - t: Testing handle.
+// =============================================================================
+
 import (
-	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -15,11 +29,14 @@ func TestHeartbeatAudit(t *testing.T) {
 
 	for _, tr := range transports {
 		t.Run(tr, func(t *testing.T) {
-			path := "test_heartbeat_" + tr
-			addr := "127.0.0.1:9100"
-			if tr == "shm" {
-				addr = path
-				defer func() { _ = os.Remove(path) }()
+			var addr string
+			switch tr {
+			case "udp":
+				addr = freeUDPAddr(t)
+			case "shm":
+				addr = filepath.Join(t.TempDir(), "test_heartbeat_"+tr)
+			default:
+				addr = freeTCPAddr(t)
 			}
 
 			// Configuration: Tight deadline (500ms), fast heartbeats (100ms)

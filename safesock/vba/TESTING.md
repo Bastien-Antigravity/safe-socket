@@ -2,11 +2,9 @@
 
 ## Prerequisites
 
-1. Build the library:
+1. Build the shared library from the `safe-socket/` root (`make build-lib` detects Windows/MINGW/MSYS/Cygwin and produces `safesock/libsafesocket/libsafesocket.dll`, or `.dylib` on macOS):
    ```bash
    make build-lib
-   # or for Windows from macOS/Linux:
-   make build-dll
    ```
 
 ## Running Tests

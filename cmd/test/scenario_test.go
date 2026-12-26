@@ -1,7 +1,20 @@
 package test
 
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Scenario-driven integration tests evaluating customized timeout, deadline,
+// and rapid heartbeat configurations under simulated latency conditions.
+//
+// DATA FLOW:
+// 1. Input: Custom SocketConfig parameters (tight handshakes, deadlines).
+// 2. Logic: Spins up server/client, runs parameterized scenario, verifies handshake success.
+// 3. Output: Pass/fail unit test assertions.
+//
+// KEY PARAMETERS:
+// - t: Testing handle.
+// =============================================================================
+
 import (
-	"fmt"
 	"testing"
 	"time"
 
@@ -12,7 +25,7 @@ import (
 // TestScenario_CustomParameters demonstrates how to parameterize the socket
 // for custom scenario testing (latency, timeouts, heartbeats).
 func TestScenario_CustomParameters(t *testing.T) {
-	addr := "127.0.0.1:9999"
+	addr := freeTCPAddr(t)
 
 	// --- CUSTOM PARAMETERS ---
 	// You can customize these values to simulate different network scenarios.
@@ -23,10 +36,8 @@ func TestScenario_CustomParameters(t *testing.T) {
 		HeartbeatInterval: 500 * time.Millisecond, // Rapid heartbeats
 	}
 
-	fmt.Printf("Starting scenario test with parameters:\n")
-	fmt.Printf(" - HandshakeTimeout: %v\n", customConfig.HandshakeTimeout)
-	fmt.Printf(" - Data Deadline:    %v\n", customConfig.Deadline)
-	fmt.Printf(" - Heartbeat:        %v\n", customConfig.HeartbeatInterval)
+	t.Logf("Starting scenario test: HandshakeTimeout=%v Deadline=%v Heartbeat=%v",
+		customConfig.HandshakeTimeout, customConfig.Deadline, customConfig.HeartbeatInterval)
 
 	// 1. Create Server with custom parameters
 	server, err := factory.CreateWithConfig("tcp-hello:scenario-server", addr, customConfig, "server", true)
@@ -46,7 +57,7 @@ func TestScenario_CustomParameters(t *testing.T) {
 	if err := client.Open(); err != nil {
 		t.Fatalf("Handshake failed with custom parameters: %v", err)
 	}
-	fmt.Printf("Handshake completed in %v\n", time.Since(start))
+	t.Logf("Handshake completed in %v", time.Since(start))
 	defer func() { _ = client.Close() }()
 
 	// 3. Verify Deadline enforcement
@@ -68,7 +79,7 @@ func TestScenario_CustomParameters(t *testing.T) {
 	select {
 	case err := <-errChan:
 		if err != nil && (time.Since(start) > 50*time.Millisecond) {
-			fmt.Printf("Successfully triggered tight deadline error: %v\n", err)
+			t.Logf("Successfully triggered tight deadline error: %v", err)
 		} else if err == nil {
 			t.Errorf("Expected timeout but operation succeeded")
 		}

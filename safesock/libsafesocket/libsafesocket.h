@@ -21,11 +21,33 @@ extern const char *_GoStringPtr(_GoString_ s);
 /* Start of preamble from import "C" comments.  */
 
 
-#line 3 "main.go"
+#line 19 "main.go"
 
 #include <stdlib.h>
 #include <string.h>
-#include "../../src/cgo_bridge/helpers.h"
+
+#ifndef SAFE_SOCKET_ABI_VERSION
+#define SAFE_SOCKET_ABI_VERSION 1
+#endif
+
+#ifndef SAFE_SOCKET_MAX_PAYLOAD
+#define SAFE_SOCKET_MAX_PAYLOAD (64 * 1024 * 1024)
+#endif
+
+#ifndef HELPERS_H
+#define HELPERS_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+char* get_socket_error(void);
+void set_socket_error(const char* err);
+void free_socket_error(char* ptr);
+#ifdef __cplusplus
+}
+#endif
+
+#endif
 
 #line 1 "cgo-generated-wrapper"
 
@@ -89,14 +111,20 @@ typedef struct { void *data; GoInt len; GoInt cap; } GoSlice;
 extern "C" {
 #endif
 
+extern GoInt32 SafeSocket_GetABIVersion(void);
 extern void SafeSocket_FreeString(char* ptr);
+extern void SafeSocket_FreeBuffer(unsigned char* ptr);
 extern char* SafeSocket_GetSocketError(void);
 extern GoInt32 SafeSocket_Create(char* profileName, char* address, char* publicIP, char* socketType, int autoConnect);
 extern GoInt32 SafeSocket_CreateExtended(char* profileName, char* address, char* publicIP, char* socketType, int handshakeTimeoutMs, int deadlineMs, int heartbeatIntervalMs, int autoConnect);
+extern GoInt32 SafeSocket_CreateWithTLS(char* profileName, char* address, char* publicIP, char* certFile, char* keyFile, char* caFile, char* tlsMode, int verifyClient, int handshakeTimeoutMs, int deadlineMs, int heartbeatIntervalMs, char* socketType, int autoConnect);
+extern void SafeSocket_SetTelemetryEnabled(int enabled);
 extern GoInt32 SafeSocket_Open(GoInt32 handle);
 extern GoInt32 SafeSocket_Close(GoInt32 handle);
 extern GoInt32 SafeSocket_Send(GoInt32 handle, unsigned char* data, int length);
+extern GoInt32 SafeSocket_SendEx(GoInt32 handle, unsigned char* data, int length, int* outWritten, int* outStatus);
 extern GoInt32 SafeSocket_Receive(GoInt32 handle, unsigned char* buffer, int maxLength);
+extern GoInt32 SafeSocket_ReceiveAlloc(GoInt32 handle, unsigned char** outBuffer);
 extern GoInt32 SafeSocket_Listen(GoInt32 handle);
 extern GoInt32 SafeSocket_Accept(GoInt32 handle);
 extern GoInt32 SafeSocket_SetIdleTimeout(GoInt32 handle, double seconds);

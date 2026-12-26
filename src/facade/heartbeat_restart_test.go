@@ -1,5 +1,19 @@
 package facade
 
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Unit tests verifying dynamic ticker restart inside HeartbeatConnection when
+// SetIdleTimeout is updated at runtime without socket reconnects.
+//
+// DATA FLOW:
+// 1. Input: Active loopback TCP connection wrapped in HeartbeatConnection.
+// 2. Logic: Updates idle timeout from 200ms to 400ms and asserts interval adapts.
+// 3. Output: Go testing assertions for dynamic ticker reconfiguration.
+//
+// KEY PARAMETERS:
+// - SetIdleTimeout: Dynamically recalculates heartbeat safety interval (IdleTimeout/2.5).
+// =============================================================================
+
 import (
 	"net"
 	"testing"
@@ -9,10 +23,16 @@ import (
 )
 
 func TestDynamicHeartbeatRestart(t *testing.T) {
-	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Failed to listen: %v", err)
+	}
 	defer func() { _ = ln.Close() }()
 
-	clientConn, _ := net.Dial("tcp", ln.Addr().String())
+	clientConn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("Failed to dial: %v", err)
+	}
 	defer func() { _ = clientConn.Close() }()
 
 	// Start with heartbeats enabled

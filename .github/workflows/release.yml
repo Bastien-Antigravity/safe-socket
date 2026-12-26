@@ -1,10 +1,13 @@
-# [FLEET-ARCHITECT] Standardized Polyglot Release
-# Sync-ID: 2026-05-11-GLOBAL-001
-name: Polyglot Release
+# [FLEET-ARCHITECT] Fleet Polyglot Release
+# Sync-ID: 2026-12-26-GLOBAL-003
+name: Fleet Release
 
 on:
   push:
     tags: ['v*']
+
+env:
+  GOPRIVATE: 'github.com/Bastien-Antigravity/*'
 
 jobs:
   build_artifacts:
@@ -18,50 +21,116 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Verify Tag & Polyglot Version Parity
+        shell: bash
+        run: |
+          if [ ! -f VERSION.txt ]; then
+            echo "ERROR: VERSION.txt is missing!" >&2
+            exit 1
+          fi
+          VERSION=$(tr -d '[:space:]' < VERSION.txt)
+          if [ -z "$VERSION" ]; then
+            echo "ERROR: VERSION.txt is empty!" >&2
+            exit 1
+          fi
+          EXPECTED_TAG="v${VERSION}"
+          if [ "${GITHUB_REF_NAME}" != "${EXPECTED_TAG}" ]; then
+            echo "ERROR: Release tag '${GITHUB_REF_NAME}' does not match VERSION.txt ('${VERSION}', expected '${EXPECTED_TAG}')" >&2
+            exit 1
+          fi
+          if ! grep -Eq "^version[[:space:]]*=[[:space:]]*\"${VERSION}\"" safesock/python/pyproject.toml; then
+            echo "ERROR: safesock/python/pyproject.toml version does not match VERSION.txt (${VERSION})" >&2
+            exit 1
+          fi
+          if ! grep -Eq "^version[[:space:]]*=[[:space:]]*\"${VERSION}\"" safesock/rust/Cargo.toml; then
+            echo "ERROR: safesock/rust/Cargo.toml version does not match VERSION.txt (${VERSION})" >&2
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "Release version verified across VERSION.txt, Python, and Rust: $VERSION (tag: $GITHUB_REF_NAME)"
+
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25'
+          go-version: '1.25.8'
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      - name: Build Shared Libraries
+      - name: Set up Rust
+        if: matrix.os != 'windows-latest'
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      - name: Build Shared Library (libsafesocket C ABI v1)
         shell: bash
         run: |
-          if grep -q "^build-all:" Makefile; then
-            make build-all
-          elif grep -q "^build:" Makefile; then
-            make build
+          case "${{ runner.os }}" in
+            macOS)   LIB_EXT="dylib" ;;
+            Windows) LIB_EXT="dll" ;;
+            *)       LIB_EXT="so" ;;
+          esac
+          mkdir -p safesock/libsafesocket
+          GOWORK=off go mod download
+          GOWORK=off go mod verify
+          GOWORK=off CGO_ENABLED=1 go build -buildmode=c-shared -o "safesock/libsafesocket/libsafesocket.${LIB_EXT}" ./cmd/libsafesocket
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            install_name_tool -id @rpath/libsafesocket.dylib safesock/libsafesocket/libsafesocket.dylib
           fi
+          test -f "safesock/libsafesocket/libsafesocket.${LIB_EXT}"
+          test -f "safesock/libsafesocket/libsafesocket.h"
+          GOWORK=off go build ./...
 
       - name: Package Python SDK
         shell: bash
         run: |
-          # Find all directories containing requirements.txt (excluding hidden ones)
-          PYTHON_DIRS=$(find . -maxdepth 3 -name "requirements.txt" -not -path "*/.*" -exec dirname {} \;)
-          for dir in $PYTHON_DIRS; do
-            if [ -f "$dir/setup.py" ] || [ -f "$dir/pyproject.toml" ]; then
-              echo "--- Packaging Python SDK in $dir ---"
-              cd "$dir"
-              python -m pip install --upgrade pip build setuptools wheel
-              python -m build
-              cd - > /dev/null
-            fi
-          done
+          case "${{ runner.os }}" in
+            macOS)   LIB_EXT="dylib" ;;
+            Windows) LIB_EXT="dll" ;;
+            *)       LIB_EXT="so" ;;
+          esac
+          cp -f "safesock/libsafesocket/libsafesocket.${LIB_EXT}" safesock/python/safesocket/
+          cp -f safesock/libsafesocket/*.h safesock/python/safesocket/
+          PLAT_TAG=$(python -c "import sysconfig; print(sysconfig.get_platform().replace('-', '_').replace('.', '_'))")
+          cd safesock/python
+          python -m pip install --upgrade pip build setuptools wheel
+          python -m build --wheel -C--build-option="--plat-name=${PLAT_TAG}"
+
+      - name: Run Authoritative Polyglot Release Verification
+        shell: bash
+        run: |
+          case "${{ runner.os }}" in
+            macOS)   LIB_EXT="dylib" ;;
+            Windows) LIB_EXT="dll" ;;
+            *)       LIB_EXT="so" ;;
+          esac
+          GOWORK=off go vet ./...
+          if [ "${{ matrix.os }}" != "windows-latest" ]; then
+            GOWORK=off go test -race -count=1 ./...
+          else
+            GOWORK=off go test -count=1 ./...
+          fi
+          python -m pip install pytest ruff
+          python -m pip install --force-reinstall safesock/python/dist/*.whl
+          ruff check --select F811,F821 safesock/python/
+          python -c "import safesocket; assert hasattr(safesocket, 'create'); print('safesocket wheel import smoke OK')"
+          LIBSAFESOCKET_PATH="$PWD/safesock/libsafesocket/libsafesocket.${LIB_EXT}" pytest -v safesock/python/tests/scenario_test.py
+          if [ "${{ matrix.os }}" != "windows-latest" ]; then
+            LIBSAFESOCKET_PATH="$PWD/safesock/libsafesocket/libsafesocket.${LIB_EXT}" cargo test --manifest-path safesock/rust/Cargo.toml --locked
+            make -C safesock/cpp/examples matrix_client
+          fi
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: artifacts-${{ matrix.os }}
           path: |
-            **/dist/*.whl
-            **/dist/*.tar.gz
-            **/lib*/*.so
-            **/lib*/*.dll
-            **/lib*/*.dylib
+            safesock/python/dist/*.whl
+            safesock/libsafesocket/*.so
+            safesock/libsafesocket/*.dll
+            safesock/libsafesocket/*.dylib
+            safesock/libsafesocket/*.h
 
   release:
     name: Create GitHub Release

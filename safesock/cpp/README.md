@@ -1,6 +1,6 @@
 # SafeSocket C++ SDK
 
-A header-only, object-oriented C++14 wrapper for the `safe-socket` ecosystem.
+A header-only C++14+ RAII wrapper (`SafeSocket.hpp`) for the `safe-socket` C ABI v1 (`libsafesocket`).
 
 ## Usage
 
@@ -9,12 +9,13 @@ A header-only, object-oriented C++14 wrapper for the `safe-socket` ecosystem.
 
 int main() {
     try {
-        // Factory creation
-        auto sock = safesock::create("tcp-hello", "localhost:8080", "", "client", true);
-        
+        auto sock = safesock::create("tcp-hello:cpp-client", "127.0.0.1:8080", "", "client", true);
+
         sock->send({ 'H', 'e', 'l', 'l', 'o' });
-        auto data = sock->receive(1024);
-        
+        auto data = sock->receive();       // default max_length=0 uses SafeSocket_ReceiveAlloc
+        auto bounded = sock->receive(4096); // max_length > 0 uses bounded SafeSocket_Receive
+    } catch (const safesock::DeliveryUnknownError& e) {
+        std::cerr << "Partial write (" << e.bytes_written() << "B): " << e.what() << std::endl;
     } catch (const safesock::SafeSocketError& e) {
         std::cerr << "Error: " << e.what() << std::endl;
     }
@@ -24,5 +25,4 @@ int main() {
 
 ## Integration
 
-Simply include `SafeSocket.hpp` in your project and link against `libsafesocket`.
-Ensure the `libsafesocket.h` header is in your include path.
+Include `SafeSocket.hpp` (which includes self-contained `../libsafesocket/libsafesocket.h`) and link against `libsafesocket`. `SocketConfig` supports explicit TLS credentials (`cert_file`, `key_file`, `ca_file`, `tls_mode`, `verify_client`) via `SafeSocket_CreateWithTLS`.

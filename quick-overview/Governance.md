@@ -6,8 +6,9 @@ tags:
 - '#service/safe-socket'
 - '#ai/ignore'
 - '#zone/3-fleet'
+- '#type/governance'
+- '#state/active'
 ---
-
 # Governance
 
 This document outlines the Behavior-Driven Development (BDD) specifications for the `safe-socket` library.
@@ -16,11 +17,12 @@ This document outlines the Behavior-Driven Development (BDD) specifications for 
 - **FEAT-001: Connection Management**: Logic for establishing, maintaining, and managing connections, including connection establishment protocols and lifecycle hooks.
 - **FEAT-002: Length-Prefixed Framing**: Implements a framing protocol where each message is prefixed by its length to ensure message isolation and allow for safe buffer pooling.
 - **FEAT-003: Adaptive Timeouts**: Manages dynamic deadlines and implements the 2.5x Heartbeat Safety Ratio to ensure connections stay alive or fail fast as needed.
-- **FEAT-004: Mutual Authentication**: Protocol for a secure identity handshake to verify the identity of both peers upon connection establishment.
-- **FEAT-005: Ultra-low Latency IPC**: Implementation details for the Shared Memory (SHM) transport, optimized for high-performance inter-process communication on the same host.
-- **FEAT-006: Graceful Shutdown**: Ensures that all buffers are flushed, pending operations are completed, and goroutines exit cleanly during a system shutdown.
-- **FEAT-007: Automatic Recovery**: Implements a jittered exponential backoff strategy for automatically reconnecting when a connection is lost.
-- **FEAT-008: Memory Isolation**: Establishes resource boundaries and OOM protection by enforcing `MaxPayloadSize` and other memory-related constraints.
+- **FEAT-004: Identity Handshake & mTLS Binding**: Unilateral client-to-server Cap'n Proto `HelloMsg` handshake, cryptographically bound to the peer's verified X.509 CN / SPIFFE URI SAN (`PeerAuthServiceAuthenticated`) whenever mTLS client verification is active, with explicit `GetPeerVerification(conn)` inspection.
+- **FEAT-005: Ultra-low Latency IPC**: Shared Memory (SHM) transport with `0600` default permissions, 128-byte cache-line-aligned metadata, exclusive `StatusConnecting` claim (`ErrShmBusy`), monotonic `SessionGen`, and dead-PID zombie reclamation.
+- **FEAT-006: Graceful Shutdown**: Ensures `SocketServer.Close()` atomically rejects new registrations, drains active connections up to `ShutdownTimeout`, force-closes stragglers, and background workers (`HeartbeatConnection`, `ReliableConnection`, `UdpListener`) terminate synchronously.
+- **FEAT-007: Automatic Recovery**: Defines the fail-fast dial/handshake boundary (`SocketClient.Open`) and delegates exponential backoff and `AppConfig` live-sync reconnection to `microservice-toolbox/conn_manager`.
+- **FEAT-008: Memory Isolation**: Establishes resource boundaries and OOM protection by enforcing `MaxPayloadSize`, header-bounded `ReadMessageBounded`, bounded RUDP windows, and capped UDP sessions.
+- **FEAT-009: Auto-Hello & WireTap Telemetry**: Governs fail-closed `auto`/`auto-hello` local-vs-remote TLS policy (`MachineDetector` + `ValidateTLSMode`) and lazy lock-free `TelemetryConnection` emission with barrier-synchronized `FlushTelemetry`.
 
 ---
-[Back to Map of Content](./Map-of-Content.md)
+[Back to Map of Content](./Ecosystem-Map-MOC.md)
