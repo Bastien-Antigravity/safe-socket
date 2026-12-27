@@ -149,7 +149,7 @@ func ResolveRuntimeConfig(
 	} else if isServer {
 		if heartbeatInterval <= 0 {
 			heartbeatInterval = 0
-		} else if heartbeatInterval < idleTimeout && float64(heartbeatInterval)*2.5 > float64(idleTimeout) {
+		} else if float64(heartbeatInterval)*2.5 > float64(idleTimeout) {
 			heartbeatInterval = time.Duration(float64(idleTimeout) / 2.5)
 			adjustedUnsafe = true
 		}
@@ -165,9 +165,13 @@ func ResolveRuntimeConfig(
 			} else {
 				heartbeatInterval = time.Duration(float64(idleTimeout) / 2.5)
 			}
-		} else if heartbeatInterval < idleTimeout && float64(heartbeatInterval)*2.5 > float64(idleTimeout) {
+		} else if float64(heartbeatInterval)*2.5 > float64(idleTimeout) {
 			heartbeatInterval = time.Duration(float64(idleTimeout) / 2.5)
 			adjustedUnsafe = true
+		}
+		if heartbeatInterval > 0 && idleTimeout < threshold {
+			heartbeatInterval = 0
+			adjustedUnsafe = false
 		}
 	}
 

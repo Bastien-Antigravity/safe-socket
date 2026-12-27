@@ -144,6 +144,43 @@ func TestShm_ZombiePIDReclaimAndStaleGenerationInvalidation(t *testing.T) {
 
 // -----------------------------------------------------------------------------
 
+func TestShm_ServerFirstStartupRejectsMissingAndDeadServer(t *testing.T) {
+	shmPath := filepath.Join(t.TempDir(), "server_first.shm")
+
+	// 1. Connecting before ListenShm must fail fast without creating an orphan backing file
+	if cli, err := ConnectShm(shmPath, time.Second); !errors.Is(err, ErrShmServerUnavailable) {
+		if cli != nil {
+			_ = cli.Close()
+		}
+		t.Fatalf("expected ErrShmServerUnavailable when SHM file missing, got %v", err)
+	}
+	if _, statErr := os.Stat(shmPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected ConnectShm not to create orphan SHM file, statErr=%v", statErr)
+	}
+
+	// 2. Active ListenShm allows ConnectShm cleanly; after server Close (StatusIdle), ConnectShm fails fast
+	ln, err := ListenShm(shmPath, time.Second)
+	if err != nil {
+		t.Fatalf("ListenShm failed: %v", err)
+	}
+	cli, err := ConnectShm(shmPath, time.Second)
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("ConnectShm after ListenShm failed: %v", err)
+	}
+	_ = cli.Close()
+	_ = ln.Close()
+
+	if cli2, err := ConnectShm(shmPath, time.Second); !errors.Is(err, ErrShmServerUnavailable) {
+		if cli2 != nil {
+			_ = cli2.Close()
+		}
+		t.Fatalf("expected ErrShmServerUnavailable after server Close, got %v", err)
+	}
+}
+
+// -----------------------------------------------------------------------------
+
 func TestUdpListener_OverflowCounterAndIdleSessionReaping(t *testing.T) {
 	lnRaw, err := ListenUDP("127.0.0.1:0", 250*time.Millisecond)
 	if err != nil {
