@@ -166,6 +166,9 @@ func (s *FramedTCPSocket) refreshWriteDeadline() {
 
 // SetIdleTimeout updates the internal idle timeout and refreshes current deadlines.
 func (s *FramedTCPSocket) SetIdleTimeout(d time.Duration) error {
+	if d < 0 {
+		d = 0
+	}
 	s.idleTimeoutNs.Store(int64(d))
 	s.lastReadDeadlineNs.Store(0)
 	s.lastWriteDeadlineNs.Store(0)
@@ -174,7 +177,7 @@ func (s *FramedTCPSocket) SetIdleTimeout(d time.Duration) error {
 	if s.Conn == nil {
 		return nil
 	}
-	if d == 0 {
+	if d <= 0 {
 		// Clear deadlines once and for all for 'forever' mode
 		_ = s.Conn.SetDeadline(time.Time{})
 	} else {

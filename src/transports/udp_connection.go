@@ -32,9 +32,12 @@ type UdpSocket struct {
 	idleTimeout time.Duration
 
 	// Server-Side: Demultiplexed session fields
-	TransientRemoteAddr *net.UDPAddr // If set, Write() uses WriteToUDP
-	recvChan            chan []byte  // Demultiplexed packet queue for server sessions
+	TransientRemoteAddr *net.UDPAddr // Immutable remote peer for server-side transient sessions
+	isTransientSession  bool
+	dynamicRemoteAddr   atomic.Pointer[net.UDPAddr] // Peer addr for unconnected raw UDP listeners
+	recvChan            chan []byte                 // Demultiplexed packet queue for server sessions
 	sessionClosed       chan struct{}
+	closed              atomic.Bool
 	closeOnce           sync.Once
 	onClose             func()
 	readDeadlineNs      atomic.Int64
@@ -66,6 +69,7 @@ func NewTransientUdpSocket(conn *net.UDPConn, addr *net.UDPAddr, data []byte, ti
 	s := &UdpSocket{
 		Conn:                conn,
 		TransientRemoteAddr: addr,
+		isTransientSession:  true,
 		idleTimeout:         timeout,
 		recvChan:            make(chan []byte, 64),
 		sessionClosed:       make(chan struct{}),
@@ -153,12 +157,15 @@ func (s *UdpSocket) refreshWriteDeadline() {
 
 // SetIdleTimeout updates the internal idle timeout and refreshes current deadlines.
 func (s *UdpSocket) SetIdleTimeout(d time.Duration) error {
+	if d < 0 {
+		d = 0
+	}
 	s.mu.Lock()
 	s.idleTimeout = d
 	s.mu.Unlock()
 
 	if s.recvChan != nil {
-		if d == 0 {
+		if d <= 0 {
 			s.readDeadlineNs.Store(0)
 			s.writeDeadlineNs.Store(0)
 		} else {
@@ -171,7 +178,7 @@ func (s *UdpSocket) SetIdleTimeout(d time.Duration) error {
 	if s.Conn == nil {
 		return nil
 	}
-	if d == 0 {
+	if d <= 0 {
 		// Clear deadlines once and for all for 'forever' mode
 		_ = s.Conn.SetDeadline(time.Time{})
 	} else {
@@ -187,13 +194,13 @@ func (s *UdpSocket) SetIdleTimeout(d time.Duration) error {
 // Warning: Messages larger than MTU (usually 1500 bytes) will be fragmented.
 // Messages larger than 64KB will fail.
 func (s *UdpSocket) Write(p []byte) (n int, err error) {
-	s.refreshWriteDeadline()
-	if s.Conn == nil {
+	if s.closed.Load() || s.Conn == nil {
 		return 0, net.ErrClosed
 	}
+	s.refreshWriteDeadline()
 
-	// If this is a transient server socket, reply to the specific remote address
-	if s.TransientRemoteAddr != nil {
+	// If this is a transient server socket, reply to the immutable remote address
+	if s.isTransientSession {
 		select {
 		case <-s.sessionClosed:
 			return 0, net.ErrClosed
@@ -201,6 +208,11 @@ func (s *UdpSocket) Write(p []byte) (n int, err error) {
 		}
 		s.lastActivityNs.Store(time.Now().UnixNano())
 		return s.Conn.WriteToUDP(p, s.TransientRemoteAddr)
+	}
+
+	// If an unconnected raw UDP listener received a peer datagram, reply to that peer
+	if peer := s.dynamicRemoteAddr.Load(); peer != nil {
+		return s.Conn.WriteToUDP(p, peer)
 	}
 
 	// Otherwise, use standard Write (client-side connected socket)
@@ -263,7 +275,7 @@ func (s *UdpSocket) Read(p []byte) (n int, err error) {
 	}
 
 	s.refreshReadDeadline()
-	if s.Conn == nil {
+	if s.closed.Load() || s.Conn == nil {
 		return 0, net.ErrClosed
 	}
 	return s.Conn.Read(p)
@@ -279,7 +291,7 @@ func (s *UdpSocket) ReadMessage() ([]byte, error) {
 	}
 
 	s.refreshReadDeadline()
-	if s.Conn == nil {
+	if s.closed.Load() || s.Conn == nil {
 		return nil, net.ErrClosed
 	}
 
@@ -296,8 +308,8 @@ func (s *UdpSocket) ReadMessage() ([]byte, error) {
 	copy(result, s.readScratch[:n])
 	s.readMu.Unlock()
 
-	if remoteAddr != nil {
-		s.TransientRemoteAddr = remoteAddr
+	if remoteAddr != nil && s.Conn.RemoteAddr() == nil {
+		s.dynamicRemoteAddr.Store(remoteAddr)
 	}
 	return result, nil
 }
@@ -306,21 +318,20 @@ func (s *UdpSocket) ReadMessage() ([]byte, error) {
 
 func (s *UdpSocket) Close() error {
 	// Server-side transient sockets share the listener's *net.UDPConn;
-	// closing a transient socket must not close the underlying listener.
-	if s.TransientRemoteAddr != nil {
+	// closing a transient socket must never close or clear the shared listener Conn.
+	if s.isTransientSession {
 		s.closeOnce.Do(func() {
+			s.closed.Store(true)
 			if s.sessionClosed != nil {
 				close(s.sessionClosed)
 			}
 			if s.onClose != nil {
 				s.onClose()
 			}
-			s.mu.Lock()
-			s.Conn = nil
-			s.mu.Unlock()
 		})
 		return nil
 	}
+	s.closed.Store(true)
 	if s.Conn == nil {
 		return nil
 	}
@@ -398,6 +409,9 @@ func (s *UdpSocket) LocalAddr() net.Addr {
 func (s *UdpSocket) RemoteAddr() net.Addr {
 	if s.TransientRemoteAddr != nil {
 		return s.TransientRemoteAddr
+	}
+	if peer := s.dynamicRemoteAddr.Load(); peer != nil {
+		return peer
 	}
 	if s.Conn == nil {
 		return nil

@@ -24,14 +24,16 @@ import (
 	"time"
 
 	"github.com/Bastien-Antigravity/safe-socket/src/interfaces"
+	"github.com/Bastien-Antigravity/safe-socket/src/transports"
 )
 
 // RUDP Header Constants
 const (
-	RudpHeaderSize = 17
-	RudpTypeData   = 0
-	RudpTypeAck    = 1
-	rudpMaxWindow  = 256
+	RudpHeaderSize     = 17
+	RudpTypeData       = 0
+	RudpTypeAck        = 1
+	rudpMaxWindow      = 256
+	rudpMaxPayloadSize = 65535 - RudpHeaderSize
 )
 
 // ErrDeliveryFailed is returned when a reliable UDP packet exceeds max retransmissions
@@ -54,6 +56,7 @@ type ReliableConnection struct {
 	readyQueue [][]byte
 
 	mu          sync.Mutex
+	writeMu     sync.Mutex
 	readMu      sync.Mutex
 	readScratch []byte
 	windowCond  *sync.Cond
@@ -96,6 +99,13 @@ func NewReliableConnection(conn interfaces.TransportConnection) *ReliableConnect
 // -----------------------------------------------------------------------------
 
 func (c *ReliableConnection) Write(p []byte) (n int, err error) {
+	if len(p) > rudpMaxPayloadSize {
+		return 0, transports.ErrFrameTooLarge
+	}
+
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
 	c.mu.Lock()
 	for len(c.unacked) >= rudpMaxWindow && c.terminalErr == nil && !c.closed {
 		c.windowCond.Wait()
@@ -129,6 +139,25 @@ func (c *ReliableConnection) Write(p []byte) (n int, err error) {
 
 	_, err = c.TransportConnection.Write(packet)
 	if err != nil {
+		c.mu.Lock()
+		if _, stillPending := c.unacked[seq]; !stillPending {
+			// An ultra-fast peer ACK already arrived and cleared seq.
+			c.mu.Unlock()
+			return len(p), nil
+		}
+		if transports.IsDeliveryUnknown(err) {
+			c.terminalErr = err
+			clear(c.unacked)
+			c.windowCond.Broadcast()
+			c.mu.Unlock()
+			_ = c.TransportConnection.Close()
+			return 0, err
+		}
+		// Definite pre-delivery failure: writeMu guarantees no higher seq was issued.
+		delete(c.unacked, seq)
+		c.nextSeq = seq
+		c.windowCond.Broadcast()
+		c.mu.Unlock()
 		return 0, err
 	}
 

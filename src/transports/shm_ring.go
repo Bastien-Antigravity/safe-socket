@@ -29,6 +29,9 @@ import (
 // ErrShmBusy is returned when an SHM session is already exclusively owned by a live peer process.
 var ErrShmBusy = errors.New("shared memory session already owned by active peer")
 
+// ErrShmServerUnavailable is returned when ConnectShm cannot attach to an initialized live SHM server.
+var ErrShmServerUnavailable = errors.New("shared memory server is not listening")
+
 // DefaultShmFileMode restricts SHM backing files to owner read/write by default.
 const DefaultShmFileMode os.FileMode = 0600
 

@@ -25,6 +25,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Bastien-Antigravity/safe-socket/src/transports"
 )
 
 type mockPacketConn struct {
@@ -34,6 +36,10 @@ type mockPacketConn struct {
 	closed  chan struct{}
 	once    sync.Once
 	writes  atomic.Int32
+
+	writeMu   sync.Mutex
+	writeErr  error
+	writtenSq []uint64
 }
 
 func newMockPacketConn(dropAll bool) *mockPacketConn {
@@ -61,6 +67,15 @@ func (m *mockPacketConn) Write(p []byte) (int, error) {
 	default:
 	}
 	m.writes.Add(1)
+	m.writeMu.Lock()
+	injectedErr := m.writeErr
+	if injectedErr == nil && len(p) >= RudpHeaderSize && p[0] == RudpTypeData {
+		m.writtenSq = append(m.writtenSq, binary.BigEndian.Uint64(p[1:9]))
+	}
+	m.writeMu.Unlock()
+	if injectedErr != nil {
+		return 0, injectedErr
+	}
 	if !m.dropAll && len(p) >= RudpHeaderSize && p[0] == RudpTypeAck {
 		ack := binary.BigEndian.Uint64(p[9:17])
 		select {
@@ -198,5 +213,80 @@ func TestReliableConnection_MaxRetriesTransitionsToErrDeliveryFailed(t *testing.
 	time.Sleep(50 * time.Millisecond)
 	if later := mock.writes.Load(); later != writesAfterClose {
 		t.Fatalf("retryLoop kept writing after Close(): before=%d after=%d", writesAfterClose, later)
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestReliableConnection_InitialWriteFailureRollbackAndDeliveryUnknown(t *testing.T) {
+	mock := newMockPacketConn(true)
+	rc := &ReliableConnection{
+		TransportConnection: mock,
+		unacked:             make(map[uint64]*pendingPacket),
+		reorderBuf:          make(map[uint64][]byte),
+		readScratch:         make([]byte, 65535),
+		stopRetry:           make(chan struct{}),
+		retryDone:           make(chan struct{}),
+		retryInterval:       20 * time.Millisecond,
+		maxRetries:          5,
+		nextSeq:             1,
+		expectedRecvSeq:     1,
+	}
+	rc.windowCond = sync.NewCond(&rc.mu)
+	go rc.retryLoop()
+	defer func() { _ = rc.Close() }()
+
+	// 1. Oversized datagram payload must fail fast before allocating any sequence number
+	oversized := make([]byte, rudpMaxPayloadSize+1)
+	if _, err := rc.Write(oversized); !errors.Is(err, transports.ErrFrameTooLarge) {
+		t.Fatalf("expected ErrFrameTooLarge for oversized payload, got %v", err)
+	}
+	if mock.writes.Load() != 0 {
+		t.Fatalf("expected 0 transport writes for oversized payload, got %d", mock.writes.Load())
+	}
+
+	// 2. Definite pre-delivery failure must roll back unacked + nextSeq so retryLoop emits 0 ghost retries
+	mock.writeMu.Lock()
+	mock.writeErr = errors.New("temporary EAGAIN")
+	mock.writeMu.Unlock()
+
+	if _, err := rc.Write([]byte("failed-once")); err == nil {
+		t.Fatal("expected initial Write to return injected error")
+	}
+	writesAfterFail := mock.writes.Load()
+	time.Sleep(60 * time.Millisecond)
+	if got := mock.writes.Load(); got != writesAfterFail {
+		t.Fatalf("retryLoop emitted ghost retries after rolled-back initial write: before=%d after=%d", writesAfterFail, got)
+	}
+
+	// Clear error: next Write MUST reuse seq=1 cleanly (no sequence gap)
+	mock.writeMu.Lock()
+	mock.writeErr = nil
+	mock.writeMu.Unlock()
+
+	if _, err := rc.Write([]byte("succeeds-as-seq1")); err != nil {
+		t.Fatalf("Write after rollback failed: %v", err)
+	}
+	mock.writeMu.Lock()
+	firstSeq := uint64(0)
+	if len(mock.writtenSq) > 0 {
+		firstSeq = mock.writtenSq[0]
+	}
+	mock.writeMu.Unlock()
+	if firstSeq != 1 {
+		t.Fatalf("expected rolled-back sequence number 1 to be reused, got seq=%d", firstSeq)
+	}
+
+	// 3. Ambiguous partial delivery error must fail-closed terminally (no duplicate replay)
+	unknownErr := &transports.WriteDeliveryUnknownError{WireBytesWritten: 8, Err: io.ErrShortWrite}
+	mock.writeMu.Lock()
+	mock.writeErr = unknownErr
+	mock.writeMu.Unlock()
+
+	if _, err := rc.Write([]byte("ambiguous-pkt")); !transports.IsDeliveryUnknown(err) {
+		t.Fatalf("expected WriteDeliveryUnknownError, got %v", err)
+	}
+	if _, err := rc.Write([]byte("after-ambiguous")); !transports.IsDeliveryUnknown(err) {
+		t.Fatalf("expected terminal delivery-unknown error on subsequent Write, got %v", err)
 	}
 }

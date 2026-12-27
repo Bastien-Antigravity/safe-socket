@@ -2,6 +2,7 @@ package models
 
 import (
 	"testing"
+	"time"
 )
 
 func TestResolveHybridTimeouts_SHMAndUDP(t *testing.T) {
@@ -51,5 +52,45 @@ func TestResolveHybridTimeouts_LocalVsDockerTCP(t *testing.T) {
 	shmCfg := NewHybridSocketConfig("shm-hello", "client", "", false)
 	if !shmCfg.DisableTimeout || shmCfg.Deadline != 0 || shmCfg.HeartbeatInterval != 0 {
 		t.Fatalf("Expected SHM NewHybridSocketConfig to have DisableTimeout=true and (0, 0), got %+v", shmCfg)
+	}
+}
+
+func TestResolveRuntimeConfig_ClampsHeartbeatEqualOrGreaterThanIdleTimeout(t *testing.T) {
+	cases := []struct {
+		name string
+		role string
+		hb   time.Duration
+	}{
+		{name: "client_equal", role: "client", hb: 10 * time.Second},
+		{name: "client_greater", role: "client", hb: 20 * time.Second},
+		{name: "server_equal", role: "server", hb: 10 * time.Second},
+		{name: "server_greater", role: "server", hb: 25 * time.Second},
+	}
+
+	const idle = 10 * time.Second
+	const want = 4 * time.Second // 10s / 2.5
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resolved := ResolveRuntimeConfig("tcp", tc.role, 5000, true, false, SocketConfig{
+				Deadline:          idle,
+				HeartbeatInterval: tc.hb,
+			})
+			if !resolved.AdjustedUnsafeHeartbeat {
+				t.Fatalf("expected AdjustedUnsafeHeartbeat=true for idle=%v hb=%v", idle, tc.hb)
+			}
+			if resolved.HeartbeatInterval != want {
+				t.Fatalf("expected clamped heartbeat %v, got %v", want, resolved.HeartbeatInterval)
+			}
+		})
+	}
+
+	// Sub-threshold idle timeouts (< MinHeartbeatThresholdLocal) disable heartbeats symmetrically on client & server
+	sub := ResolveRuntimeConfig("tcp", "client", 5000, true, false, SocketConfig{
+		Deadline:          100 * time.Millisecond,
+		HeartbeatInterval: 500 * time.Millisecond,
+	})
+	if sub.HeartbeatInterval != 0 {
+		t.Fatalf("expected sub-threshold idle timeout to disable heartbeats, got %v", sub.HeartbeatInterval)
 	}
 }

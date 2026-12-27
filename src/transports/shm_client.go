@@ -14,6 +14,8 @@ package transports
 // =============================================================================
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"sync/atomic"
 	"time"
@@ -32,16 +34,18 @@ func ConnectShm(path string, timeout time.Duration) (interfaces.TransportConnect
 
 // -----------------------------------------------------------------------------
 
-// ConnectShmWithPerm opens the SHM backing file using perm (default 0600), claims exclusive
-// client ownership via atomic CAS (rejecting concurrent active clients with ErrShmBusy while
-// safely reclaiming crashed zombie PIDs), increments SessionGen, and resets the ring cursors.
+// ConnectShmWithPerm opens an existing server-initialized SHM backing file, verifies a live
+// SHM server is listening, claims exclusive client ownership via atomic CAS (rejecting
+// concurrent active clients with ErrShmBusy while safely reclaiming crashed zombie PIDs),
+// increments SessionGen, and resets the ring cursors.
 func ConnectShmWithPerm(path string, timeout time.Duration, perm os.FileMode) (interfaces.TransportConnection, error) {
-	if perm == 0 {
-		perm = DefaultShmFileMode
-	}
+	_ = perm
 
-	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, perm)
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: %w", ErrShmServerUnavailable, err)
+		}
 		return nil, err
 	}
 
@@ -51,15 +55,9 @@ func ConnectShmWithPerm(path string, timeout time.Duration, perm os.FileMode) (i
 		return nil, err
 	}
 
-	// Grow file if needed and enforce restrictive permissions on freshly created files
-	if info.Size() == 0 {
-		_ = file.Chmod(perm)
-	}
 	if info.Size() < int64(TotalSize) {
-		if err := file.Truncate(int64(TotalSize)); err != nil {
-			_ = file.Close()
-			return nil, err
-		}
+		_ = file.Close()
+		return nil, ErrShmServerUnavailable
 	}
 
 	// Map the file
@@ -70,6 +68,18 @@ func ConnectShmWithPerm(path string, timeout time.Duration, perm os.FileMode) (i
 	}
 
 	t := NewShmTransport(file, m, "client", timeout)
+
+	// Server-first contract: require a live, initialized SHM server before claiming client slot.
+	srvStatus := atomic.LoadUint64(t.ServerStatus)
+	srvPID := uint64(0)
+	if t.PeerPID != nil {
+		srvPID = atomic.LoadUint64(t.PeerPID)
+	}
+	if srvStatus == StatusIdle || srvPID == 0 || !isProcessAlive(srvPID) {
+		_ = m.Unmap()
+		_ = file.Close()
+		return nil, ErrShmServerUnavailable
+	}
 
 	// Exclusive atomic claim: reject concurrent live clients; reclaim stale zombie PIDs safely.
 	curStatus := atomic.LoadUint64(t.ClientStatus)

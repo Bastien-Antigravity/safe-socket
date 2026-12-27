@@ -33,12 +33,14 @@ var (
 
 // -----------------------------------------------------------------------------
 
-// Register stores a socket/connection and returns a strictly positive int32 handle.
+// Register stores a socket/connection and returns a strictly positive unique int32 handle.
 func Register(val interface{}) int32 {
 	for {
 		handle := int32(NextHandle.Add(1) & 0x7fffffff)
-		if handle > 0 {
-			Registry.Store(handle, val)
+		if handle <= 0 {
+			continue
+		}
+		if _, loaded := Registry.LoadOrStore(handle, val); !loaded {
 			return handle
 		}
 	}
